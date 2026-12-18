@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import time
 
 import cv2
 import numpy as np
@@ -64,10 +66,17 @@ class Memo:
     一小块；以前压成 12×12 再比平均差，同字数的两个名字（如寒冰射手→暗夜猎手）会被当成没变。"""
     ROWS = 24    # 缩略图行高；宽按原比例，最多 8 倍
     TOL = 12.0   # 逐像素差 99 分位在这以内算没变（换一个字也有 90 以上，截图噪声约 1）
+    LIMIT = 200  # 一种尺寸约 20 个位置；超过就是窗口大小换过很多次
+    # 移植 upstream 1.3.1：没认出的结果也复用，但条件严得多：连着三次截图逐像素差都在 STILL_TOL 以内
+    # （真的静止，不是在淡入），最多复用 STILL_HOLD_S 秒就重认一次，减少停在大厅、排队时的空闲 OCR。
+    STILL_TOL = 2.0
+    STILL_HOLD_S = 2.0
 
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
         self._d: dict = {}
         self.seen = {}  # 诊断日志用：同样的情况只记一次
+        self._clock = clock
+        self.still_hits = 0  # 诊断：没认出的结果复用了几次
 
     def _sig(self, crop):
         h, w = crop.shape[:2]
@@ -80,11 +89,21 @@ class Memo:
         sig = self._sig(crop)
         key = (key, crop.shape)
         hit = self._d.get(key)
-        same = hit is not None and float(np.percentile(np.abs(hit[0] - sig), 99)) < self.TOL
+        diff = float(np.percentile(np.abs(hit[0] - sig), 99)) if hit is not None else math.inf
+        same = diff < self.TOL
         if same and hit[2] and (keep is None or keep(hit[1])):
             return hit[1]
+        now = self._clock()
+        still = diff < self.STILL_TOL
+        if still and hit[3] and 0 <= now - hit[4] < self.STILL_HOLD_S:
+            self.still_hits += 1
+            self._d[key] = (sig, hit[1], same, True, hit[4])
+            return hit[1]
         val = fn(crop)
-        self._d[key] = (sig, val, same)  # 和上次画面一样才算静止，下次可以直接复用
+        if len(self._d) >= self.LIMIT and key not in self._d:
+            self._d.clear()  # 选人中途反复拖窗口大小：每个尺寸一套缓存，到上限就从头存
+        # 和上次画面一样才算静止，下次可以直接复用；still：和上次几乎一模一样，没认出的结果也能短时间复用
+        self._d[key] = (sig, val, same, still, now)
         return val
 
 

@@ -50,9 +50,18 @@ def test_recorded_left_shift_is_rejected_before_publish_or_save(tmp_path, caplog
     det = detector_with_centers(centers, path)
     original = det.calibration
     det._low_match_reads = 1
-    assert det.scan_full(np.zeros((2160, 3840, 3), np.uint8)) is None
+    # 1.1.9（移植 upstream 1.3.1）：中间那条间距对不上，选组时直接剔除；左右两张照常出、缺中间，
+    # 不当成认全，也不覆盖已确认的校准。
+    offer = det.scan_full(np.zeros((2160, 3840, 3), np.uint8))
+    assert offer is not None
+    assert offer.slots == ["0", None, "2"] and not offer.padded
     assert det.calibration is original
-    assert det._low_match_reads == 1
+    assert path.read_bytes() == before
+    # _calibrate 本身仍拒绝重叠几何并记日志
+    bad_group = [(TextLine(n, 1.0, (int(cx - 80), 865, int(cx + 80), 905)), str(i), 100.0)
+                 for i, (n, cx) in enumerate(zip(("甲甲", "乙乙", "丙丙"), centers))]
+    assert det._calibrate(bad_group, 3840, 2160) is False
+    assert det.calibration is original
     assert path.read_bytes() == before
     assert "拒绝三选一校准" in caplog.text
 

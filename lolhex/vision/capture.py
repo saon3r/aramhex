@@ -29,10 +29,30 @@ def grab(rect: Rect, mask: bool = True) -> np.ndarray:
     自动截图要看浮窗摆得对不对，用 mask=False。"""
     shot = _mss().grab({"left": rect.left, "top": rect.top, "width": rect.width, "height": rect.height})
     arr = np.asarray(shot)  # BGRA
-    img = np.ascontiguousarray(arr[:, :, :3])
+    # 移植 upstream 1.3.1：cvtColor 去掉透明通道，比跨步拷贝快得多（1080p 12 → 0.2 毫秒，4K 42 → 2.6 毫秒），结果逐字节相同
+    img = _bgra_to_bgr(arr)
     if mask:
         mask_drawn(img, rect, window.drawn_rects())
     return img
+
+
+def _bgra_to_bgr(arr: np.ndarray) -> np.ndarray:
+    try:
+        import cv2
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    except Exception:  # 没装 cv2、数组形状怪：老做法
+        return np.ascontiguousarray(arr[:, :, :3])
+
+
+def release() -> None:
+    """释放本线程持有的 mss 截屏句柄和缓存位图（不在局内时调用，避免 4K 位图常驻内存）。"""
+    inst = getattr(_local, "mss", None)
+    if inst is not None:
+        _local.mss = None
+        try:
+            inst.close()
+        except Exception:
+            pass
 
 
 def mask_drawn(img: np.ndarray, rect: Rect, drawn) -> int:

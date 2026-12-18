@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.9
+
+- Fixed a champ-select overlay paint bug where clearing the overlay could raise an error because a local variable shadowed the `win` module.
+- Sped up screen capture (~15× faster BGRA→BGR conversion via OpenCV), released the screen-capture buffer when not in game, and moved background stats verification off the UI lock to prevent stutters during updates.
+- Added stat-shard screen recognition (e.g. *Tenacity Shard*, *Ability Haste Shard*, *Care Package*) so the app skips unnecessary full-screen scans while a stat-anvil screen is open, plus still-screen caching in champ select / lobby to reduce idle OCR.
+- Improved full-screen card-row detection to prefer properly spaced card titles so augment names mentioned in card descriptions cannot crowd out real cards.
+- Updated *Weapon of Destiny* (`3081`) item hints to allow multiple items from the same build path without style prefixes and added 2 px width padding so win-rate text is not truncated at 125%/150% DPI scaling.
+- Hardened `calibration.json` with atomic writes and two-resolution memory, guarded `config.json` against out-of-range or huge numbers, guarded `rapidfuzz` matcher errors, and added automatic recovery plus a one-time tray notice if the recognition loop hits repeated errors.
+
 ## 1.1.8
 
 - Added a **Background** button at the bottom right of the in-game details panel to cycle between **Transparent**, **Semi-transparent**, and **Opaque**, saved automatically so text stays readable over bright map areas.

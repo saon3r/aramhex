@@ -208,10 +208,14 @@ def test_destiny_style_v1_maps_styles_to_english_and_renders_cleanly(store):
 
     split = store.augment_items("10", "3081")
     assert split is not None and len(split["items"]) == 3
-    assert [r["style"] for r in split["items"]] == ["ap", "ad", "tank"]
+    # 1.1.9（移植 upstream 1.3.1）：命运之武器不再在装备名前写 AD/AP 等流派前缀，数据给几件列几件（最多三件）
+    assert [r["name"] for r in split["items"]] == ["Dusk and Dawn", "Unending Hunger", "Heartsteel"]
+    assert all("style" not in r for r in split["items"])
     labels = [BadgeLayer._item_hint_label(r) for r in split["items"]]
-    assert labels == ["AP · Dusk and Dawn", "AD · Unending Hunger", "Tank · Heartsteel"]
+    assert labels == ["Dusk and Dawn", "Unending Hunger", "Heartsteel"]
     assert not any(CJK.search(t) for t in labels)
+    # _item_hint_label 仍支持显式传入 style 码的本地化渲染
+    assert BadgeLayer._item_hint_label({"name": "Dusk and Dawn", "style": "ap"}) == "AP · Dusk and Dawn"
 
     unsplit = store.augment_items("1", "3081")
     assert unsplit is not None and "style" not in unsplit["items"][0]

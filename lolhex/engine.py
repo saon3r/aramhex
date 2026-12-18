@@ -268,8 +268,12 @@ class Engine:
         self._reevaluate()
 
     def rescan(self) -> None:
-        if self._detector:
-            self._detector._last_fp = None
+        det = self._detector
+        if det:
+            if hasattr(det, "invalidate"):
+                det.invalidate()
+            else:
+                det._last_fp = None
         self._rescan.set()
 
     def set_game_lang(self, lang: str) -> None:
@@ -679,7 +683,56 @@ class Engine:
         except Exception:  # 提示逻辑坏掉不能拖垮识别线程
             log.exception("卡面证据处理异常")
 
+    MEMORY_BACKOFF_S = (2.0, 5.0, 10.0, 30.0)  # 连续内存不够时识别线程歇这么久（逐次加长）
+    VISION_RESTART_WINDOW_S = 600.0
+    VISION_RESTART_NOTICE = 3
+
+    @staticmethod
+    def _is_memory_error(e: BaseException) -> bool:
+        text = str(e).lower()
+        return isinstance(e, MemoryError) or any(
+            t in text for t in ("bad allocation", "bad_alloc", "unable to allocate", "failed to allocate", "out of memory")
+        )
+
+    def _note_vision_restart(self) -> None:
+        """识别线程整轮出错重来。短时间反复出错时在状态里标出来，浮窗据此提醒玩家一次（移植 upstream 1.3.1）。"""
+        now = time.monotonic()
+        recent = [t for t in getattr(self, "_vision_restarts", []) if now - t < self.VISION_RESTART_WINDOW_S]
+        self._vision_restarts = recent + [now]
+        if len(self._vision_restarts) < self.VISION_RESTART_NOTICE:
+            return
+        with self._lock:
+            if self.state["vision"].get("failing"):
+                return
+            self.state["vision"]["failing"] = True
+        log.warning("识别线程 %d 分钟内出错重来 %d 次",
+                    int(self.VISION_RESTART_WINDOW_S // 60), len(self._vision_restarts))
+
     def _vision_loop(self) -> None:
+        """识别线程（移植 upstream 1.3.1）：外层兜底，循环里任何未预期错误都不让线程静默退出。"""
+        from .vision import capture
+
+        mem_streak = 0
+        while not self._stop.is_set():
+            try:
+                self._vision_run()
+                return
+            except Exception as e:
+                if self._is_memory_error(e):
+                    mem_streak += 1
+                    backoff = self.MEMORY_BACKOFF_S[min(mem_streak, len(self.MEMORY_BACKOFF_S)) - 1]
+                else:
+                    mem_streak = 0
+                    backoff = 1.0
+                if repr(e) != self._vision_error:
+                    self._vision_error = repr(e)
+                    log.exception("识别线程意外中断，将自动重试")
+                self._note_vision_restart()
+                self._stop.wait(backoff)
+            finally:
+                capture.release()
+
+    def _vision_run(self) -> None:
         from .vision import capture
         from .vision.detector import AugmentDetector
 
@@ -690,8 +743,9 @@ class Engine:
         except Exception:
             pass
         last_full = last_strip = 0.0
-        visible = False
+        visible = bool(self.state.get("offer"))
         misses = 0  # 刷新动画会短暂缺卡，连续 3 次识别不到才算关闭
+        mem_streak = 0
         while not self._stop.is_set():
             if self.state["phase"] != "ingame":
                 if visible:
@@ -699,6 +753,7 @@ class Engine:
                     visible = False
                 if self._detector is not None:
                     self._log_vision_cost(self._detector)
+                capture.release()  # 不在局内就关掉截屏实例：避免 4K 位图常驻内存
                 self._suppress_cards_notice()
                 self.state["vision"]["status"] = "idle"
                 self._rescan.wait(1.0)
@@ -729,6 +784,8 @@ class Engine:
                     if now - last_strip >= self.settings.scan_interval_ms / 1000 * self.settings.speed_factor:
                         last_strip = now
                         sr = det.strip_rect(rect)
+                        if sr is None:
+                            continue
                         strip = capture.grab(sr)
                         offer = det.check_strip(strip, rect)
                         # 面板证据稍后用这张已有截图算（失败不影响 offer）。
@@ -739,7 +796,7 @@ class Engine:
                         # 还在用默认位置时照常按 bootstrap 间隔扫，本机校准过就 30 秒一次
                         confirmed = det.confirmed_for(rect.width, rect.height)
                         every = 30 if confirmed else self.settings.bootstrap_interval_s * self.settings.speed_factor
-                        if offer is None and not visible and now - last_full > every:
+                        if offer is None and not visible and not getattr(det, "non_offer_screen", False) and now - last_full > every:
                             last_full = now
                             frame = capture.grab(rect)
                             offer = det.scan_full(frame, (rect.left, rect.top))
@@ -764,7 +821,11 @@ class Engine:
                     log.exception("识别异常")
                 else:
                     log.debug("识别异常（同一原因，已记录）：%s", e)
+                if self._is_memory_error(e):
+                    mem_streak += 1
+                    self._stop.wait(self.MEMORY_BACKOFF_S[min(mem_streak, len(self.MEMORY_BACKOFF_S)) - 1])
             else:
+                mem_streak = 0
                 if ran:
                     self._clear_ocr_error()  # 能正常扫就说明识别器可用
                 if evidence_image is not None:

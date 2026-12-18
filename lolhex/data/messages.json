@@ -220,7 +220,8 @@
     "vision.scanning": "Scanning",
     "warning.cards_unrecognised": "Cards are on screen, but no augment could be recognised. The layout may have changed; details are in the log.",
     "warning.fullscreen": "The game may be in full-screen mode, which cannot be captured. In the game settings, set Window Mode to Borderless or Windowed.",
-    "warning.ocr_unavailable": "Add the 'Optical character recognition' feature for {language} in Windows Settings > Time & language > Language & region. Windows OCR cannot read this client language until you do."
+    "warning.ocr_unavailable": "Add the 'Optical character recognition' feature for {language} in Windows Settings > Time & language > Language & region. Windows OCR cannot read this client language until you do.",
+    "warning.vision_failing": "Recognition hit repeated errors and is retrying automatically. If augments still do not appear, quit and reopen AramHex."
   },
   "zh_CN": {
     "about.disclaimer": "Stats are collected from the Chinese (CN) server. Unofficial tool, not affiliated with Tencent or Riot Games.",
@@ -443,6 +444,7 @@
     "vision.scanning": "扫描中",
     "warning.cards_unrecognised": "卡面上有内容，但一个海克斯都没认出来。界面布局可能变了；详情见日志。",
     "warning.fullscreen": "游戏可能是全屏模式，无法识别。请在游戏内设置-窗口模式中选择无边框/窗口。",
-    "warning.ocr_unavailable": "请在 Windows 设置 > 时间和语言 > 语言和区域里，为 {language} 添加「光学字符识别」可选功能；装好前不识别卡面和英雄名。"
+    "warning.ocr_unavailable": "请在 Windows 设置 > 时间和语言 > 语言和区域里，为 {language} 添加「光学字符识别」可选功能；装好前不识别卡面和英雄名。",
+    "warning.vision_failing": "识别反复出错，正在自动重试。如果一直认不出海克斯，请退出助手再打开。"
   }
 }
