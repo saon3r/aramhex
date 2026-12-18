@@ -288,7 +288,8 @@ class BadgeLayer(_Layer):
             if show_win and row.get("win") is not None:
                 text += tr("overlay.item_hint.row", win=_pct(row["win"]), games=row["games"])
             texts.append(text)
-        width = min(340, max(240, max((fm.horizontalAdvance(t) + 46 for t in texts), default=240)))
+        # 多留 2 像素（移植 upstream 1.3.1）：Qt 在 125%/150% 缩放下测量宽度带小数，正好等宽会被省略成「55.…」
+        width = min(340, max(240, max((fm.horizontalAdvance(t) + 48 for t in texts), default=240)))
         height = 42 + 28 * len(rows)
         rect = QRect(int(cx - width / 2), int(yc + BOTTOM_EDGE - height if below else y0 - 4 - height), width, height)
         p.setPen(Qt.NoPen)
@@ -411,17 +412,17 @@ class ChampSelectLayer(_Layer):
                 big.setBold(True)
                 small = QFont("Microsoft YaHei UI")
                 small.setPixelSize(max(9, int(px * 0.85)))
-                win = s.get("win")
-                win_txt = _pct(win) if self.show_win else ""
+                rate = s.get("win")  # 别叫 win：会把模块 win 变成局部变量，上面 cs 为空时 win.set_drawn 会 UnboundLocalError
+                win_txt = _pct(rate) if self.show_win else ""
                 grade = s.get("grade") or ""
                 if kind == "bench":
                     color = QColor(95, 211, 141) if s in better else QColor(215, 218, 226)
                     r = QRect(int(x0 - 4), int(y1 + 2), int(pw + 8), int(px * 1.45))
                 elif kind == "cards":  # 卡片正下方
-                    color = win_color(win)
+                    color = win_color(rate)
                     r = QRect(int(x0 + pw * 0.07), int(y1 + 6), int(pw * 0.86), int(px * 3.0))
                 else:
-                    color = win_color(win)
+                    color = win_color(rate)
                     r = QRect(int(x1 + pw * 1.9), int((y0 + y1) / 2 - px * 1.5), int(pw * 1.2), int(px * 3.0))
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(10, 12, 16, 225))
@@ -1045,6 +1046,11 @@ class Overlay:
             notify = getattr(self, "notify", None)
             if notify:
                 notify(tr("warning.fullscreen"))
+        if snap.get("vision", {}).get("failing") and not getattr(self, "_failing_warned", False):
+            self._failing_warned = True  # 每次打开软件最多提醒一次；日志里有每次出错的原因
+            notify = getattr(self, "notify", None)
+            if notify:
+                notify(tr("warning.vision_failing"))
         game = win.find_game_window()
         grect = win.client_rect(game) if game else None
         game_foreground = bool(grect and win.is_foreground(game))

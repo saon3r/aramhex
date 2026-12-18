@@ -13,15 +13,20 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
+import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
+from ..config import atomic_write_text
 from .matcher import NameMatcher
 from .ocr import TextLine, get_ocr
 from .window import Rect
@@ -37,6 +42,13 @@ REC_HEIGHT = 48                   # 识别前把标题块缩放到这个高度
 # 识别不到就照常整块扫描，扫到三张后换成本机的校准结果。
 DEFAULT_BOXES = [(0.2309, 0.3869, 0.3923, 0.4335), (0.4231, 0.3869, 0.5845, 0.4335),
                  (0.6152, 0.3869, 0.7767, 0.4335)]
+# 实机三张卡的水平间距（相对窗口高度，约 0.34H）；用于同排几何筛选，避免描述里的海克斯名挤掉真卡（移植 upstream 1.3.1）
+CARD_SPACING_H = (DEFAULT_BOXES[2][0] - DEFAULT_BOXES[0][0]) / 2 * 16 / 9
+# 属性碎片（「韧性碎片」「Tenacity Shard」「…のかけら」「Care Package」等）和三选一标题在同一位置。
+# 读到两列以上是碎片时，NON_OFFER_HOLD_S 秒内不做兜底整块扫描（移植 upstream 1.3.1）。
+NON_OFFER_SUFFIXES = ("碎片", "shard", "shards", "かけら")
+NON_OFFER_HOLD_S = 5.0
+SHARD_NEAR = 80.0
 
 
 @dataclass
@@ -175,6 +187,11 @@ class AugmentDetector:
         self._stable: Offer | None = None
         self._pending: list[dict | None] = [None] * 3
         self._low_match_reads = 0  # 已稳定后，有限次数的真实低识别批次；指纹缓存空值不算。
+        self._non_offer_until = 0.0  # 标题条读到属性碎片界面：这之前不当三选一、不兜底整块扫描
+        self._track_lock = threading.RLock()
+        # 上一种窗口大小认出过的位置（移植 upstream 1.3.1，calibration.json 的 previous）；来回切分辨率不用重新定位
+        self._spare: Calibration | None = None
+        self._parked: Calibration | None = None
         self._observation = 0
         # 最近一次真实读数（缓存命中沿用上次的像素结论）：matched 是原始识别到的标题数，
         # 与能不能发布 Offer 无关；engine 用它判断「一个标题都没认出来」。
@@ -182,18 +199,51 @@ class AugmentDetector:
         # 这局花在认字上的次数和时间（秒），对局结束写进日志，玩家说卡的时候看
         # *_cpu 是本线程实际算了多久（单线程推理在调用线程上跑）；比 *_s（墙钟）小很多说明线程在排队等 CPU
         self.cost = {"strip": 0, "strip_s": 0.0, "strip_cpu": 0.0, "strip_ocr": 0,
-                     "full": 0, "full_s": 0.0, "full_cpu": 0.0}
+                     "full": 0, "full_s": 0.0, "full_cpu": 0.0, "non_offer": 0}
         if calib_path and calib_path.exists():
             try:
                 d = json.loads(calib_path.read_text(encoding="utf-8"))
                 calibration = Calibration([tuple(b) for b in d["boxes"]], tuple(d["size"]))
                 if calibration.valid():
                     self.calibration = calibration
+                    self._spare = self._saved_spare(d.get("previous"), tuple(calibration.size))
                 else:
                     # 文件留着供诊断；先用默认位置，等一次有效的整块扫描再替换。
                     log.warning("忽略无效三选一校准：标题区域越界、重叠或顺序错误")
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
                 self.calibration = None
+
+    @staticmethod
+    def _saved_spare(raw, current: tuple) -> Calibration | None:
+        """calibration.json 的 previous：上一种窗口大小的位置。坏了或和现在同一个大小都不用。"""
+        if not isinstance(raw, dict):
+            return None
+        try:
+            prev = Calibration([tuple(b) for b in raw["boxes"]], tuple(raw["size"]))
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return None
+        return prev if prev.valid() and tuple(prev.size) != current else None
+
+    def _use_saved_size(self, w: int, h: int) -> bool:
+        """换到本机认出过的另一种窗口大小：直接用那时的位置（_parked 或 previous）。"""
+        for slot in ("_parked", "_spare"):
+            saved = getattr(self, slot)
+            if saved is None or tuple(saved.size) != (w, h):
+                continue
+            if slot == "_spare":
+                cur = self.calibration if self.calibration and not self.calibration.guess else None
+                self._spare = self._parked or cur
+            self._parked = None
+            self.calibration = saved
+            log.info("窗口换成 %dx%d：用本机在这个大小上认出过的位置", w, h)
+            self._save_calibration()
+            return True
+        return False
+
+    @property
+    def non_offer_screen(self) -> bool:
+        """标题条刚读到的是属性碎片界面（不是三选一）。"""
+        return time.monotonic() < self._non_offer_until
 
     @property
     def ocr(self):
@@ -203,49 +253,79 @@ class AugmentDetector:
 
     def clear_tracking(self) -> None:
         """离开对局时保留定位校准，丢弃上一局标题与待确认读数。"""
-        self._last_fp = self._last_result = self._last_window = None
-        self._cells = [None]*3
-        self._stable = None
-        self._pending = [None]*3
-        self._low_match_reads = 0
+        with self._track_lock:
+            self._last_fp = self._last_result = self._last_window = None
+            self._cells = [None]*3
+            self._stable = None
+            self._pending = [None]*3
+            self._low_match_reads = 0
+            self._non_offer_until = 0.0
 
     def set_matcher(self, matcher: NameMatcher) -> None:
-        self.matcher = matcher
-        self._last_fp = None
-        self._cells = [None] * 3
-        self._low_match_reads = 0
+        with self._track_lock:
+            self.matcher = matcher
+            self._last_fp = None
+            self._cells = [None] * 3
+            self._low_match_reads = 0
+
+    def invalidate(self) -> None:
+        """手动要求重新识别：清空标题条指纹缓存。"""
+        with self._track_lock:
+            self._last_fp = None
 
     def calibrated_for(self, w: int, h: int) -> bool:
-        return self.calibration is not None and tuple(self.calibration.size) == (w, h)
+        with self._track_lock:
+            return self.calibration is not None and tuple(self.calibration.size) == (w, h)
 
     def confirmed_for(self, w: int, h: int) -> bool:
-        return self.calibrated_for(w, h) and not self.calibration.guess
+        with self._track_lock:
+            return self.calibration is not None and tuple(self.calibration.size) == (w, h) and not self.calibration.guess
 
     def ensure_calibration(self, w: int, h: int) -> None:
-        """这个窗口大小还没校准过：先用默认位置，第一次选海克斯就能走轻量检查。"""
-        if not self.calibrated_for(w, h):
-            self.calibration = Calibration.default(w, h)
+        """这个窗口大小还没校准过：先用本机记住的另一种大小，没有再用默认位置。"""
+        with self._track_lock:
+            if not self.calibrated_for(w, h):
+                if not self._use_saved_size(w, h):
+                    if (self._parked is None and self.calibration is not None
+                            and not self.calibration.guess and tuple(self.calibration.size) != (w, h)):
+                        self._parked = self.calibration
+                    self.calibration = Calibration.default(w, h)
+                self._last_fp = None
+                self._cells = [None] * 3
+                self._stable = None
+                self._pending = [None] * 3
+                self._low_match_reads = 0
+
+    def reset_calibration(self) -> None:
+        with self._track_lock:
+            self.calibration = None
+            self._spare = self._parked = None
             self._last_fp = None
             self._cells = [None] * 3
             self._stable = None
             self._pending = [None] * 3
             self._low_match_reads = 0
-
-    def reset_calibration(self) -> None:
-        self.calibration = None
-        self._last_fp = None
-        self._cells = [None] * 3
-        self._stable = None
-        self._pending = [None] * 3
-        self._low_match_reads = 0
-        if self.calib_path and self.calib_path.exists():
-            self.calib_path.unlink()
+            self._non_offer_until = 0.0
+            if self.calib_path:
+                try:
+                    self.calib_path.unlink(missing_ok=True)
+                except OSError as e:
+                    log.warning("校准文件删不掉：%s", e)
 
     def _save_calibration(self) -> None:
-        # 写盘前再查一次：任何路径都不该把坏几何留在玩家机器上。
-        if self.calib_path and self.calibration and self.calibration.valid():
-            self.calib_path.write_text(json.dumps({"boxes": self.calibration.boxes,
-                                                   "size": self.calibration.size}), encoding="utf-8")
+        # 写盘前再查一次：任何路径都不该把坏几何留在玩家机器上；原子写防写一半损坏（移植 upstream 1.3.1）。
+        with self._track_lock:
+            if self.calib_path and self.calibration and self.calibration.valid():
+                data = {"boxes": self.calibration.boxes, "size": self.calibration.size}
+                if (self._parked is not None and not self.calibration.guess
+                        and tuple(self._parked.size) != tuple(self.calibration.size)):
+                    self._spare, self._parked = self._parked, None
+                if self._spare is not None and tuple(self._spare.size) != tuple(self.calibration.size):
+                    data["previous"] = {"boxes": self._spare.boxes, "size": self._spare.size}
+                try:
+                    atomic_write_text(self.calib_path, json.dumps(data))
+                except OSError as e:
+                    log.warning("校准文件写不进去：%s", e)
 
     # ---------- 1. 全区域扫描 ----------
 
@@ -253,7 +333,8 @@ class AugmentDetector:
         """frame 为整个游戏客户区。找到 ≥2 张卡返回 Offer；3 张齐全时顺便校准。"""
         t0, c0 = time.perf_counter(), time.thread_time()
         try:
-            return self._scan_full(frame, origin)
+            with self._track_lock:
+                return self._scan_full(frame, origin)
         finally:
             self.cost["full"] += 1
             self.cost["full_s"] += time.perf_counter() - t0
@@ -310,20 +391,59 @@ class AugmentDetector:
 
     @staticmethod
     def _pick_row(hits, H):
-        """同一水平线上、横向分开的匹配项；一张卡只取分数最高的一条。"""
+        """同一水平线上、间距像一组海克斯卡的匹配项；避免描述里提到的海克斯名挤掉真卡（移植 upstream 1.3.1）。"""
         best: list = []
         for ln, _, _ in hits:
             row = [t for t in hits if abs(t[0].cy - ln.cy) < 0.03 * H]
-            # 同一张卡上可能匹配到多行（标题 + 描述里提到别的海克斯名），按横向距离去重。
-            # 同名（同一 aid）在两处命中时只留分数最高的一条：它不该挤掉真正的中卡。
             row.sort(key=lambda t: -t[2])
-            uniq: list = []
-            for t in row:
-                if all(abs(t[0].cx - u[0].cx) > 0.08 * H and t[1] != u[1] for u in uniq):
-                    uniq.append(t)
+            uniq = AugmentDetector._fitting_cards(row, H)
             if len(uniq) > len(best):
                 best = uniq
-        return best[:3]
+        return best
+
+    @staticmethod
+    def _fitting_cards(row, H) -> list:
+        """从同一行的匹配里挑间距像一组三选一海克斯卡的几张（2 或 3 张、无重复 ID）。"""
+        pool = row[:10]  # 已按分数从高到低；同一列的标题和干扰条都在里面
+        for n in (3, 2):
+            fits = [c for c in itertools.combinations(pool, n)
+                    if len({t[1] for t in c}) == n
+                    and AugmentDetector._card_spacing([t[0].cx for t in c], H)]
+            if fits:
+                return list(max(fits, key=lambda c: AugmentDetector._fit_rank(c, H)))
+        return []
+
+    @staticmethod
+    def _fit_rank(cards, H):
+        c = sorted(t[0].cx for t in cards)
+        gaps = np.diff(c)
+        even = len(c) >= 3 and AugmentDetector._even(c, H)
+        unit = float(np.mean(gaps)) if even else float(min(gaps))
+        if len(c) == 2:
+            unit /= max(1, round(unit / (CARD_SPACING_H * H)))
+        off = abs(unit / (CARD_SPACING_H * H) - 1)
+        spread = float(np.max(np.abs(gaps - np.mean(gaps)))) / float(np.mean(gaps)) if even else 0.0
+        return (even, -round(off * 10), -round(spread * 20), sum(t[2] for t in cards))
+
+    @staticmethod
+    def _card_spacing(centers, H) -> bool:
+        c = sorted(centers)
+        if len(c) >= 3 and AugmentDetector._even(c, H):
+            return True
+        if len(c) == 2:
+            gap = c[1] - c[0]
+            if 0.2 * H <= gap <= 0.5 * H:
+                return True  # 相邻两张：和三张齐全时允许的卡距范围一样
+            k = gap / (CARD_SPACING_H * H)
+            return round(k) == 2 and abs(k - 2) <= 0.2
+        return False
+
+    @staticmethod
+    def _even(centers, H) -> bool:
+        """卡片等距、间距像海克斯卡（约 0.34 个窗口高度）。"""
+        gaps = np.diff(sorted(centers))
+        mean = float(np.mean(gaps))
+        return 0.2 * H <= mean <= 0.5 * H and float(np.max(np.abs(gaps - mean))) <= 0.15 * mean
 
     @staticmethod
     def _assign_columns(group, W):
@@ -382,9 +502,10 @@ class AugmentDetector:
 
     def strip_rect(self, win: Rect) -> Rect | None:
         """三个标题框的外接矩形（屏幕坐标），只截这一条。"""
-        if not self.calibrated_for(win.width, win.height):
-            return None
-        pb = self.calibration.pixel_boxes(win.width, win.height)
+        with self._track_lock:
+            if not self.calibrated_for(win.width, win.height):
+                return None
+            pb = self.calibration.pixel_boxes(win.width, win.height)
         x0, y0 = min(b[0] for b in pb), min(b[1] for b in pb)
         x1, y1 = max(b[2] for b in pb), max(b[3] for b in pb)
         if self.rarities:
@@ -401,28 +522,33 @@ class AugmentDetector:
 
     def check_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
         """strip 为 strip_rect 截图。画面没变化时直接复用上次结果（确认失败期间除外）。"""
-        fp = fingerprint(strip)
-        now = time.monotonic()
-        active = self._last_result is not None
-        confirming = self._stable is not None and 0 < self._low_match_reads < self.LOW_MATCH_READS
-        due = any(c is None for c in self._cells) or (active and any(
-            now-c["at"] >= self.RECHECK_SECONDS for c in self._cells))
-        if (self._last_window == win and not fp_changed(self._last_fp, fp) and not due
-                and not any(self._pending) and not confirming):
-            log.debug("海克斯OCR source=cache observation=%d", self._observation)
-            return replace(self._last_result, source="cache") if self._last_result else None
-        if self._last_window != win:
-            self._cells = [None] * 3
-            self._low_match_reads = 0
-        self._last_fp = fp
-        self._last_window = win
-        t0, c0 = time.perf_counter(), time.thread_time()
-        try:
-            return self._read_strip(strip, win)
-        finally:
-            self.cost["strip"] += 1
-            self.cost["strip_s"] += time.perf_counter() - t0
-            self.cost["strip_cpu"] += time.thread_time() - c0
+        with self._track_lock:
+            if not self.calibrated_for(win.width, win.height):
+                return None
+            fp = fingerprint(strip)
+            now = time.monotonic()
+            active = self._last_result is not None
+            confirming = self._stable is not None and 0 < self._low_match_reads < self.LOW_MATCH_READS
+            due = any(c is None for c in self._cells) or (active and any(
+                now-c["at"] >= self.RECHECK_SECONDS for c in self._cells))
+            if (self._last_window == win and not fp_changed(self._last_fp, fp) and not due
+                    and not any(self._pending) and not confirming):
+                if self._non_offer_until > 0 and now < self._non_offer_until:
+                    self._non_offer_until = now + NON_OFFER_HOLD_S  # 画面没变，还是那个碎片界面
+                log.debug("海克斯OCR source=cache observation=%d", self._observation)
+                return replace(self._last_result, source="cache") if self._last_result else None
+            if self._last_window != win:
+                self._cells = [None] * 3
+                self._low_match_reads = 0
+            self._last_fp = fp
+            self._last_window = win
+            t0, c0 = time.perf_counter(), time.thread_time()
+            try:
+                return self._read_strip(strip, win)
+            finally:
+                self.cost["strip"] += 1
+                self.cost["strip_s"] += time.perf_counter() - t0
+                self.cost["strip_cpu"] += time.thread_time() - c0
 
     def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
         pb = self.calibration.pixel_boxes(win.width, win.height)
@@ -467,6 +593,14 @@ class AugmentDetector:
         offer = Offer(slots, texts, scores, boxes, padded=True, source="strip", observation=self._observation)
         self.last_read = {"matched": offer.matched(), "fresh": any(fresh),
                           "source": "strip", "observation": self._observation}
+        shards = sum(1 for i, read in enumerate(fresh) if read and not slots[i] and _non_offer_title(texts[i]))
+        if offer.matched() < 2 and shards >= 2:
+            if not self.non_offer_screen:
+                log.info("标题条读到属性碎片界面 %s：不是三选一，%g 秒内不整块扫描", texts, NON_OFFER_HOLD_S)
+            self._non_offer_until = now + NON_OFFER_HOLD_S
+            self.cost["non_offer"] = self.cost.get("non_offer", 0) + 1
+        elif offer.matched() >= 2:
+            self._non_offer_until = 0.0
         if self.calibration.guess and offer.matched() == 3:
             self.calibration.guess = False  # 默认位置在本机对上了，存下来
             self._save_calibration()
@@ -530,11 +664,13 @@ class AugmentDetector:
         """
         from .cardframe import card_presence, frame_strip_bounds
         w, h = int(win.width), int(win.height)
-        cal = self.calibration if self.calibrated_for(w, h) else Calibration.default(w, h)
-        pb = cal.pixel_boxes(w, h)
+        with self._track_lock:
+            cal = self.calibration if self.calibrated_for(w, h) else Calibration.default(w, h)
+            pb = cal.pixel_boxes(w, h)
+            matched = int(self.last_read.get("matched") or 0)
         result = {"cards": 0, "labels": [None, None, None],
                   "frame": "full" if full else "strip", "width": w, "height": h,
-                  "matched": int(self.last_read.get("matched") or 0)}
+                  "matched": matched}
         if image is None or getattr(image, "ndim", 0) != 3 or image.shape[2] < 3:
             return result
         bounds = frame_strip_bounds(pb, h)
@@ -566,9 +702,10 @@ class AugmentDetector:
 
     def column_of(self, x: int, y: int, win: Rect) -> int | None:
         """屏幕坐标 (x, y) 落在哪张卡的竖列上；用于记录玩家点了哪张。"""
-        if not self.calibrated_for(win.width, win.height):
-            return None
-        pb = self.calibration.pixel_boxes(win.width, win.height)
+        with self._track_lock:
+            if not self.calibrated_for(win.width, win.height):
+                return None
+            pb = self.calibration.pixel_boxes(win.width, win.height)
         spacing = (pb[2][0] - pb[0][0]) / 2
         title_y = (pb[0][1] + pb[0][3]) / 2 + win.top
         if abs(y - title_y) > 0.35 * win.height:
@@ -578,3 +715,48 @@ class AugmentDetector:
             if abs(x - cx) < spacing / 2:
                 return i
         return None
+
+
+def _shard_key(text: str) -> str:
+    """比较用：去空白、小写，去掉结尾的「x2」（「ランダムのかけらx2」）。"""
+    t = "".join(ch for ch in unicodedata.normalize("NFKC", text or "") if not ch.isspace()).lower()
+    return t[:-2] if len(t) > 2 and t[-2] == "x" and t[-1].isdigit() else t
+
+
+@lru_cache(maxsize=1)
+def _shard_keys() -> frozenset[str]:
+    from .. import i18n
+    return frozenset(k for n in i18n.shard_names() if len(k := _shard_key(n)) >= 3)
+
+
+@lru_cache(maxsize=1)
+def _augment_keys() -> tuple[str, ...]:
+    """各语言的海克斯名（比较用写法）：近似认碎片时，读到的字离哪个海克斯名更近或一样近就不算碎片。"""
+    from .. import i18n
+    keys = {_shard_key(n) for names in (i18n._table().get("augments") or {}).values() for n in names.values()}
+    return tuple(sorted(k for k in keys if len(k) >= 2))
+
+
+def _near(got: str, name: str) -> float:
+    """读到的字和某个名字有多像（0–100）。比名字短的按片段比，但至少要有名字的六成长、4 个字。"""
+    from rapidfuzz import fuzz
+    if len(got) < len(name):
+        return fuzz.partial_ratio(got, name) if len(got) >= max(4, 0.6 * len(name)) else 0.0
+    return fuzz.ratio(got, name)
+
+
+@lru_cache(maxsize=256)
+def _near_shard(t: str) -> bool:
+    best = max((_near(t, k) for k in _shard_keys()), default=0.0)
+    return best >= SHARD_NEAR and all(_near(t, k) < best for k in _augment_keys())
+
+
+def _non_offer_title(text: str) -> bool:
+    """标题条读到的是属性碎片这类非海克斯的选择框：至少 3 个字，以「碎片」「Shard」「かけら」结尾，
+    或者就是某个碎片名；认错一两个字、比任何海克斯名都像也算（移植 upstream 1.3.1）。"""
+    t = _shard_key(text)
+    if len(t) < 3:
+        return False
+    if t.endswith(NON_OFFER_SUFFIXES) or t in _shard_keys():
+        return True
+    return len(t) >= 4 and _near_shard(t)

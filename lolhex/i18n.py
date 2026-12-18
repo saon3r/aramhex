@@ -100,6 +100,15 @@ def ui_texts(key: str, lang: str) -> list[str]:
     return out
 
 
+def shard_names() -> tuple[str, ...]:
+    """各语言的属性碎片名（「韧性碎片」「Tenacity Shard」「行動妨害耐性のかけら」「Care Package」……）。
+    不分设置里选的语言都认：哪种语言都没有叫这些名字的海克斯，选错语言的玩家也能用。"""
+    out: list[str] = []
+    for names in (_table().get("shards") or {}).values():
+        out.extend(n for n in names if n not in out)
+    return tuple(out)
+
+
 # 缺 OCR 识别包时的提示：内部代码（en_US、zh_CN）在 Windows 界面上根本看不到，玩家要照着
 # 设置里显示的语言名和标签才找得到。语言名放在文案目录里，和界面语言一起切换。
 OCR_PACK_KEYS = {"zh_CN": "ocr.pack.zh_cn", "en_US": "ocr.pack.en_us", "ja_JP": "ocr.pack.ja_jp"}

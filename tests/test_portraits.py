@@ -276,7 +276,7 @@ def test_clicking_own_panel_keeps_client_foreground(monkeypatch):
 
 
 def test_memo_retries_unrecognized_until_found():
-    """称号淡入时先认不出；画面只差一点（缩略图没超阈值）也要重认，不能一直用"认不出"的缓存。"""
+    """称号淡入时先认不出；画面只差一点（低于 TOL 但高于 STILL_TOL）也要重认，不能一直用"认不出"的缓存。"""
     memo = champselect.Memo()
     results = iter([None, None, "268"])
     calls = []
@@ -285,11 +285,13 @@ def test_memo_retries_unrecognized_until_found():
         calls.append(1)
         return next(results)
 
-    a = np.full((40, 40, 3), 100, np.uint8)
-    assert memo("k", a, fn, bool) is None
-    assert memo("k", a.copy(), fn, bool) is None
-    assert memo("k", a.copy(), fn, bool) == "268"
-    assert memo("k", a.copy(), fn, bool) == "268"  # 认出来之后照常复用
+    f1 = np.full((40, 40, 3), 100, np.uint8)
+    f2 = np.full((40, 40, 3), 105, np.uint8)
+    f3 = np.full((40, 40, 3), 110, np.uint8)
+    assert memo("k", f1, fn, bool) is None
+    assert memo("k", f2, fn, bool) is None
+    assert memo("k", f3, fn, bool) == "268"
+    assert memo("k", f3.copy(), fn, bool) == "268"  # 认出来之后照常复用
     assert len(calls) == 3
 
 

@@ -211,16 +211,20 @@ def _band_shrink(tables_all: tuple[dict, dict], tables_band: tuple[dict, dict]) 
     return int(min(SHRINK_MAX, max(SHRINK_MIN, 0.25 / tau2)))
 
 
-def load_best(folders: list[tuple[Path, str]]) -> Dataset | None:
-    """在几个候选目录里挑样本最新、校验通过的一份。"""
+def load_best(folders: list) -> Dataset | None:
+    """在几个候选目录里挑样本最新、校验通过的一份。候选可以是 (目录, 来源)，也可以是已经构造好的 Dataset。"""
     best = None
-    for folder, origin in folders:
-        try:
-            ds = Dataset(folder, origin)
-        except (DatasetError, OSError, ValueError) as e:
-            if (Path(folder) / "latest.json").exists():
-                log.warning("统计数据 %s 不能用：%s", folder, e)
-            continue
+    for item in folders:
+        if isinstance(item, Dataset):
+            ds = item
+        else:
+            folder, origin = item
+            try:
+                ds = Dataset(folder, origin)
+            except (DatasetError, OSError, ValueError) as e:
+                if (Path(folder) / "latest.json").exists():
+                    log.warning("统计数据 %s 不能用：%s", folder, e)
+                continue
         if best is None or (ds.snapshot_at, ds.patch) > (best.snapshot_at, best.patch):
             best = ds
     return best
@@ -376,9 +380,31 @@ class PublicStore(DataStore):
 
     # ---------- 数据集 ----------
 
+    def _bundled_dataset(self) -> Dataset | None:
+        """程序自带的那份不会变：构造一次留着，每次挑数据不用再核对一遍（移植 upstream 1.3.1）。"""
+        cached = getattr(self, "_bundled_ds", None)
+        if cached is not None and cached.folder == self.bundled:
+            return cached
+        try:
+            self._bundled_ds = Dataset(self.bundled, "bundled")
+        except (DatasetError, OSError, ValueError) as e:
+            if (self.bundled / "latest.json").exists():
+                log.warning("统计数据 %s 不能用：%s", self.bundled, e)
+            return None
+        return self._bundled_ds
+
     def reload_dataset(self) -> bool:
-        """重新挑选数据；换了一份返回 True。换数据后把已验证的静态表并进本地种子。"""
-        ds = load_best(_cached_folders(self.downloaded) + [(self.bundled, "bundled")])
+        """重新挑选数据；换了一份返回 True。校验与预读放在锁外，减少后台换数据时阻塞界面。"""
+        candidates = list(_cached_folders(self.downloaded))
+        bundled = self._bundled_dataset()
+        if bundled is not None:
+            candidates.append(bundled)
+        ds = load_best(candidates)
+        if ds is not None:
+            try:  # 第一次读表也挪到锁外（_apply_ranks 要用）
+                ds.table(self.band if self.band and ds.bands_available() else None)
+            except (OSError, ValueError):
+                pass
         with self._lock:
             changed = ds is not None and (self.dataset is None or ds.revision != self.dataset.revision)
             if changed or ds is None:
@@ -715,6 +741,11 @@ class PublicStore(DataStore):
         if not isinstance(raw, list):
             return None
         by_style = str(augment_id) == "3081" and cfg.get("recommendation_style") == "destiny_style_v1"
+        # 移植 upstream 1.3.1：命运之武器按装备去重、不写 AD/AP 流派前缀，同一流派可以有多件（最多三行），
+        # 支持可选 style_max（正整数，每个流派最多几行）；未知流派名仍按装备列出。
+        style_max = (cfg.get("style_max") if by_style and type(cfg.get("style_max")) is int
+                     and cfg.get("style_max") > 0 else None)
+        per_style: dict[str, int] = {}
         rows, seen = [], set()
         for x in raw:
             if not isinstance(x, dict):
@@ -723,10 +754,8 @@ class PublicStore(DataStore):
             if not iid.isascii() or not iid.isdigit() or len(iid) > 6:
                 continue
             raw_style = x.get("style") if by_style else None
-            if by_style and raw_style not in self._DESTINY_STYLES:
-                continue
-            identity = raw_style if by_style else iid
-            if identity in seen:
+            style = self._DESTINY_STYLES.get(raw_style) if by_style else None
+            if iid in seen or (style_max and style and per_style.get(style, 0) >= style_max):
                 continue
             meta = self.items.get(iid) or {}
             name = meta.get("name") or x.get("name")
@@ -738,12 +767,10 @@ class PublicStore(DataStore):
             show = cfg.get("show_winrate", True) is True and x.get("show_winrate", True) is True
             row = {"item": iid, "name": name[:24], "icon": meta.get("icon"),
                    "games": g, "win": w / g if show and g else None}
-            if by_style:
-                style = self._DESTINY_STYLES[raw_style]
-                if style is not None:
-                    row["style"] = style
             rows.append(row)
-            seen.add(identity)
+            if by_style and style:
+                per_style[style] = per_style.get(style, 0) + 1
+            seen.add(iid)
             if len(rows) == 3:  # 卡片另一侧的空位只放三行；人工推荐的先后顺序不重排
                 break
         return {"source": cfg["source"], "items": rows} if rows else None

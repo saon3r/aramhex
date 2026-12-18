@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 
 from rapidfuzz import fuzz, process
+
+log = logging.getLogger(__name__)
 
 _PUNCT = re.compile(r"[\s·•・:：,，.。!！?？'\"“”‘’()（）\[\]【】<>《》\-—_~～|/\\]+")
 
@@ -46,6 +49,14 @@ class NameMatcher:
 
     def match(self, text: str) -> tuple[str | None, float]:
         q = normalize(text)
+        try:
+            return self._match_name(q, text)
+        except (TypeError, ValueError, IndexError) as e:
+            # 移植 upstream 1.3.1：rapidfuzz 异常按没认出处理，每种只记一次，不拖垮识别循环
+            _log_failure(e)
+            return None, 0.0
+
+    def _match_name(self, q: str, text: str) -> tuple[str | None, float]:
         if not q or not self._keys:
             return None, 0.0
         if len(q) < 2:  # 只剩一个字（「邦！」、英雄「慎」）：只认完全一样的，模糊匹配太容易错
@@ -89,3 +100,19 @@ class NameMatcher:
 
 def _has_bang(s: str) -> bool:
     return "!" in unicodedata.normalize("NFKC", s or "")
+
+
+_failures: set[str] = set()
+
+
+def _log_failure(e: Exception) -> None:
+    key = f"{type(e).__name__}: {e}"[:200]
+    if key not in _failures:
+        _failures.add(key)
+        log.warning("名字匹配出错，按没认出处理（rapidfuzz %s）：%s", implementation(), key)
+
+
+def implementation() -> str:
+    """rapidfuzz 实际用的实现：cpp（C++ 扩展）或 python（纯 Python，慢很多）。"""
+    mod = getattr(fuzz.ratio, "__module__", "") or ""
+    return "python" if mod.endswith("_py") else "cpp" if "cpp" in mod else mod or "unknown"

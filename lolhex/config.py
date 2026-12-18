@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -105,6 +106,50 @@ def _parse_config(raw: bytes) -> dict:
     raise ValueError("不是合法的 JSON")
 
 
+# 手改设置文件时常见的怪值（负数、0、超大）：时间间隔类的项读设置时收回到这个范围（移植 upstream 1.3.1）
+_RANGES = {
+    "refresh_hours": (0.5, 720),
+    "scan_interval_ms": (50, 5000),
+    "bootstrap_interval_s": (0.5, 60),
+    "match_threshold": (30, 100),
+    "smoothing_games": (0, 100000),
+}
+
+
+def _check_fields(s, log) -> None:
+    """读设置时逐项按默认值的类型检查：类型不对、不是有限数的回到默认值，间隔类的收回到 _RANGES。"""
+    dflt = type(s)()
+    bad = []
+    for f in fields(s):
+        name, base, v = f.name, getattr(dflt, f.name), getattr(s, f.name)
+        if not isinstance(base, (bool, int, float, str)):
+            continue
+        if isinstance(base, bool):
+            ok = isinstance(v, bool)
+        elif isinstance(base, (int, float)):
+            # 先在原值上比较、夹范围，再换类型：几百位的 JSON 整数转 float 会 OverflowError
+            ok = (type(v) is int or (type(v) is float and math.isfinite(v)
+                                     and (isinstance(base, float) or v.is_integer())))
+            if ok:
+                lo, hi = _RANGES.get(name, (None, None))
+                if lo is not None and not lo <= v <= hi:
+                    bad.append(f"{name}={v}"[:60])
+                    v = min(max(v, lo), hi)
+                try:
+                    v = type(base)(v)
+                except OverflowError:
+                    ok = False
+                else:
+                    setattr(s, name, v)
+        else:
+            ok = isinstance(v, str)
+        if not ok:
+            bad.append(f"{name}={v!r}"[:60])
+            setattr(s, name, base)
+    if bad:
+        log.warning("设置文件里有怪值，已改回默认或收回范围：%s", "，".join(bad))
+
+
 @dataclass
 class Settings:
     # 在悬浮层与主界面显示胜率数值。关掉后只显示评级与排名。
@@ -168,6 +213,7 @@ class Settings:
                 log.warning("设置文件读不了：%s", e)
         known = {f.name for f in fields(cls)}
         s = cls(**{k: v for k, v in data.items() if k in known and k != "extra"})
+        _check_fields(s, log)
         s.extra = {k: v for k, v in data.items() if k not in known and k not in REMOVED}
         s.fresh_install = not data and not broken  # 没有设置文件：第一次装（用来区分「刚安装」和「刚更新」）
         from .i18n import normalize_lang
