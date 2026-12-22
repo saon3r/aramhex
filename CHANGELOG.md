@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.10
+
+- Added full **4-card augment choice** support (which went live on 17 December):
+  - Recognises and badges all 4 cards instead of only 3, and displays a 4th slot in the main window when 4 cards are shown.
+  - Stores 3-card and 4-card layouts separately in `calibration.json` so a 4-card game can never overwrite your 3-card calibration and break subsequent games.
+  - Alternates between 3-card and 4-card layouts before the first augment in a game, switches immediately on garbled/half-cut titles, and uses a 5-second initial fallback scan so switching between 3-card and 4-card games works right away without restarting the app.
+  - Automatically discards legacy off-center 3-of-4 calibrations saved by older versions.
+- Fixed false *"Cards are on screen, but no augment could be recognised"* warnings while a Stat Shard / Stat Anvil screen is open.
+
 ## 1.1.9
 
 - Fixed a champ-select overlay paint bug where clearing the overlay could raise an error because a local variable shadowed the `win` module.

@@ -49,26 +49,64 @@ CARD_SPACING_H = (DEFAULT_BOXES[2][0] - DEFAULT_BOXES[0][0]) / 2 * 16 / 9
 NON_OFFER_SUFFIXES = ("碎片", "shard", "shards", "かけら")
 NON_OFFER_HOLD_S = 5.0
 SHARD_NEAR = 80.0
+# 标题条连续读到半截名字（高置信度但不匹配，多半是三选一/四选一布局错位）：先切另一种张数试读，再整块扫描（移植 upstream 1.1.8/1.2.0）
+GARBLED_READS = 2
+GARBLED_HOLD_S = 1.0
+GARBLED_CONF = 0.8
+CARD_COUNTS = (3, 4)  # 三选一和四选一：卡距、卡宽和标题高度相同，整组以屏幕中心对称
+TRIAL_S = 3.0
+
+
+def _band(W: int, H: int) -> tuple[int, int, int, int]:
+    """整块扫描的区域（像素）。16:9 及更宽照旧；窄屏四选一两边的卡贴近画面边缘，左右适当放宽。"""
+    half = min(0.5, (1.5 * CARD_SPACING_H + 0.11) * H / max(1, W))
+    bx0, bx1 = min(BAND[0], 0.5 - half), max(BAND[2], 0.5 + half)
+    return int(bx0 * W), int(BAND[1] * H), int(bx1 * W), int(BAND[3] * H)
+
+
+def _shifted_boxes(boxes, count: int) -> list[tuple[float, float, float, float]]:
+    """按已有卡距和框宽，排出 count 张以中心对称的标题框（比例坐标）。"""
+    centers = [(b[0] + b[2]) / 2 for b in boxes]
+    spacing = (centers[-1] - centers[0]) / (len(boxes) - 1)
+    mid = sum(centers) / len(centers)
+    half = (boxes[0][2] - boxes[0][0]) / 2
+    y0, y1 = boxes[0][1], boxes[0][3]
+    return [(c - half, y0, c + half, y1) for c in (mid + (i - (count - 1) / 2) * spacing for i in range(count))]
+
+
+def _layout_boxes(boxes, count: int) -> list[tuple[float, float, float, float]]:
+    """把本机现有的标题框换成 count 张的排法：卡距、框高照旧，窄屏最外侧贴边时收窄框宽（卡心不动）。"""
+    shifted = _shifted_boxes(boxes, count)
+    centers = [(b[0] + b[2]) / 2 for b in shifted]
+    spacing = (centers[-1] - centers[0]) / (count - 1)
+    half = min((shifted[0][2] - shifted[0][0]) / 2, centers[0], 1 - centers[-1], spacing / 2)
+    y0, y1 = shifted[0][1], shifted[0][3]
+    return [(c - half, y0, c + half, y1) for c in centers]
 
 
 @dataclass
 class Calibration:
-    """三个标题框，存为相对窗口的比例坐标 (x0, y0, x1, y1)。guess：默认位置，还没在本机确认过。"""
+    """三/四个标题框，存为相对窗口的比例坐标 (x0, y0, x1, y1)。guess：默认位置，还没在本机确认过。"""
     boxes: list[tuple[float, float, float, float]]
     size: tuple[int, int]
     guess: bool = False
 
     @classmethod
-    def default(cls, w: int, h: int) -> "Calibration":
+    def default(cls, w: int, h: int, count: int = 3) -> "Calibration":
         k = (16 / 9) * h / max(1, w)  # 16:9 → 1；更宽的屏幕卡片往中间收
-        boxes = [(0.5 + (x0 - 0.5) * k, y0, 0.5 + (x1 - 0.5) * k, y1) for x0, y0, x1, y1 in DEFAULT_BOXES]
+        raw = DEFAULT_BOXES if count == 3 else _shifted_boxes(DEFAULT_BOXES, count)
+        boxes = [(0.5 + (x0 - 0.5) * k, y0, 0.5 + (x1 - 0.5) * k, y1) for x0, y0, x1, y1 in raw]
         return cls(boxes, (w, h), guess=True)
+
+    @property
+    def count(self) -> int:
+        return len(self.boxes)
 
     def pixel_boxes(self, w: int, h: int) -> list[tuple[int, int, int, int]]:
         return [(int(a * w), int(b * h), int(c * w), int(d * h)) for a, b, c, d in self.boxes]
 
     def valid(self) -> bool:
-        """标题区域必须有限、在客户区内、从左到右且互不重叠；不要求固定间距。
+        """标题区域必须有限、在客户区内、从左到右且互不重叠；支持 3 或 4 张卡。
 
         载入存档、整块扫描的候选定位、写盘前都走这里。故意把类型检查写得很宽：
         calibration.json 是玩家机器上的文件，坏字段只能被判无效，不能抛异常
@@ -80,7 +118,7 @@ class Calibration:
             if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
                        and math.isfinite(v) and v > 0 for v in self.size):
                 return False
-            if not isinstance(self.boxes, (tuple, list)) or len(self.boxes) != 3:
+            if not isinstance(self.boxes, (tuple, list)) or len(self.boxes) not in CARD_COUNTS:
                 return False
             width, height = int(self.size[0]), int(self.size[1])
             prev_right = None
@@ -187,11 +225,19 @@ class AugmentDetector:
         self._stable: Offer | None = None
         self._pending: list[dict | None] = [None] * 3
         self._low_match_reads = 0  # 已稳定后，有限次数的真实低识别批次；指纹缓存空值不算。
+        self._garbled_reads = 0    # 连续几次标题条只读到半截名字（三选一/四选一错位时快速切换）
+        self._garbled_since = 0.0
         self._non_offer_until = 0.0  # 标题条读到属性碎片界面：这之前不当三选一、不兜底整块扫描
+        self._trial_from: Calibration | None = None
+        self._trial_at = 0.0
         self._track_lock = threading.RLock()
-        # 上一种窗口大小认出过的位置（移植 upstream 1.3.1，calibration.json 的 previous）；来回切分辨率不用重新定位
-        self._spare: Calibration | None = None
-        self._parked: Calibration | None = None
+        # 本机确认过的三张、四张标题位置（calibration.json 的 layouts）：张数 → 位置
+        self._layouts: dict[int, Calibration] = {}
+        # 上一种窗口大小认出过的位置（calibration.json 的 previous）：(最近那份, 张数 → 位置)
+        self._spare: tuple[Calibration, dict[int, Calibration]] | None = None
+        self._parked: tuple[Calibration, dict[int, Calibration]] | None = None
+        self._alternating = False
+        self._derived: Calibration | None = None
         self._observation = 0
         # 最近一次真实读数（缓存命中沿用上次的像素结论）：matched 是原始识别到的标题数，
         # 与能不能发布 Offer 无关；engine 用它判断「一个标题都没认出来」。
@@ -200,45 +246,210 @@ class AugmentDetector:
         # *_cpu 是本线程实际算了多久（单线程推理在调用线程上跑）；比 *_s（墙钟）小很多说明线程在排队等 CPU
         self.cost = {"strip": 0, "strip_s": 0.0, "strip_cpu": 0.0, "strip_ocr": 0,
                      "full": 0, "full_s": 0.0, "full_cpu": 0.0, "non_offer": 0}
-        if calib_path and calib_path.exists():
-            try:
-                d = json.loads(calib_path.read_text(encoding="utf-8"))
-                calibration = Calibration([tuple(b) for b in d["boxes"]], tuple(d["size"]))
-                if calibration.valid():
-                    self.calibration = calibration
-                    self._spare = self._saved_spare(d.get("previous"), tuple(calibration.size))
-                else:
-                    # 文件留着供诊断；先用默认位置，等一次有效的整块扫描再替换。
-                    log.warning("忽略无效三选一校准：标题区域越界、重叠或顺序错误")
-            except (OSError, ValueError, KeyError, TypeError, OverflowError):
-                self.calibration = None
+        self.calibration = self._load_calibration()
+        self._cells, self._pending = [None] * self._n(), [None] * self._n()
+
+    def _n(self) -> int:
+        """当前定位的卡片数（3 或 4）；各列跟踪状态都按它的长度。"""
+        return self.calibration.count if self.calibration is not None else 3
+
+    def _layout_changed(self) -> None:
+        """换成另一种卡片数：上一组卡的跟踪状态不能按列对到新布局上。"""
+        n = self._n()
+        self._last_fp = self._last_result = self._last_window = None
+        self._cells, self._pending = [None] * n, [None] * n
+        self._stable = None
+        self._low_match_reads = 0
+
+    def _fit_tracking(self) -> None:
+        """保证各列跟踪状态长度与当前定位张数一致。"""
+        n = self._n()
+        if (len(self._cells) != n or len(self._pending) != n
+                or (self._stable is not None and len(self._stable.slots) != n)):
+            self._layout_changed()
 
     @staticmethod
-    def _saved_spare(raw, current: tuple) -> Calibration | None:
+    def _is_polluted_three_of_four(cal: Calibration) -> bool:
+        """旧版只支持三张卡时，四选一会被错存成偏左半张的三框（0.132, 0.324, 0.515）。载入时自动丢弃。"""
+        if cal.count != 3:
+            return False
+        w, h = cal.size
+        centers = [(b[0] + b[2]) * w / 2 for b in cal.boxes]
+        if not AugmentDetector._even(centers, h):
+            return False
+        spacing = (centers[2] - centers[0]) / 2
+        offsets = [(c - w / 2) / spacing for c in centers]
+        err3 = max(abs(u - s) for u, s in zip(offsets, (-1.0, 0.0, 1.0)))
+        err4 = min(
+            max(abs(u - s) for u, s in zip(offsets, (-1.5, -0.5, 0.5))),
+            max(abs(u - s) for u, s in zip(offsets, (-0.5, 0.5, 1.5))),
+        )
+        return err4 < 0.15 and err3 > 0.35
+
+    def _load_calibration(self) -> Calibration | None:
+        if not (self.calib_path and self.calib_path.exists()):
+            return None
+        try:
+            d = json.loads(self.calib_path.read_text(encoding="utf-8"))
+            calibration = Calibration([tuple(b) for b in d["boxes"]], tuple(d["size"]))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            log.warning("忽略损坏三选一校准：文件无法解析或尺寸、坐标类型错误")
+            return None
+        self._layouts = self._saved_layouts(d)
+        self._spare = self._saved_spare(d.get("previous"), tuple(calibration.size))
+        if not calibration.valid():
+            # 文件留着供诊断；先用默认位置，等一次有效的整块扫描再替换。
+            log.warning("忽略无效三选一校准：标题区域越界、重叠或顺序错误")
+            return None
+        if self._is_polluted_three_of_four(calibration):
+            log.warning("忽略旧版偏置的三张校准（实际为四选一前/后三列），下次重新定位")
+            return None
+        self._layouts[calibration.count] = calibration
+        return calibration
+
+    @classmethod
+    def _saved_layouts(cls, d) -> dict[int, Calibration]:
+        raw = d.get("layouts") if isinstance(d, dict) else None
+        out: dict[int, Calibration] = {}
+        for v in raw.values() if isinstance(raw, dict) else ():
+            try:
+                c = Calibration([tuple(b) for b in v["boxes"]], tuple(v["size"]))
+            except (ValueError, KeyError, TypeError, OverflowError):
+                continue
+            if c.valid() and not cls._is_polluted_three_of_four(c):
+                out[c.count] = c
+        return out
+
+    @classmethod
+    def _saved_spare(cls, raw, current: tuple) -> tuple[Calibration, dict[int, Calibration]] | None:
         """calibration.json 的 previous：上一种窗口大小的位置。坏了或和现在同一个大小都不用。"""
         if not isinstance(raw, dict):
             return None
         try:
-            prev = Calibration([tuple(b) for b in raw["boxes"]], tuple(raw["size"]))
+            latest = Calibration([tuple(b) for b in raw["boxes"]], tuple(raw["size"]))
         except (ValueError, KeyError, TypeError, OverflowError):
             return None
-        return prev if prev.valid() and tuple(prev.size) != current else None
+        if not latest.valid() or tuple(latest.size) == current or cls._is_polluted_three_of_four(latest):
+            return None
+        layouts = {n: c for n, c in cls._saved_layouts(raw).items() if tuple(c.size) == tuple(latest.size)}
+        layouts[latest.count] = latest
+        return latest, layouts
+
+    def _known_here(self) -> tuple[Calibration, dict[int, Calibration]] | None:
+        """现在这个窗口大小本机认出过的位置：(最近那份, 张数 → 位置)；只有默认位置时返回 None。"""
+        cur = self.calibration
+        if cur is None:
+            return None
+        size = tuple(cur.size)
+        layouts = {n: c for n, c in self._layouts.items() if tuple(c.size) == size and not c.guess}
+        if not cur.guess:
+            layouts[cur.count] = cur
+        if not layouts:
+            return None
+        return (cur if not cur.guess else layouts[min(layouts)]), layouts
 
     def _use_saved_size(self, w: int, h: int) -> bool:
         """换到本机认出过的另一种窗口大小：直接用那时的位置（_parked 或 previous）。"""
         for slot in ("_parked", "_spare"):
             saved = getattr(self, slot)
-            if saved is None or tuple(saved.size) != (w, h):
+            if saved is None or tuple(saved[0].size) != (w, h):
                 continue
+            latest, layouts = saved
             if slot == "_spare":
-                cur = self.calibration if self.calibration and not self.calibration.guess else None
-                self._spare = self._parked or cur
+                self._spare = self._parked or self._known_here()
             self._parked = None
-            self.calibration = saved
+            self._layouts = dict(layouts)
+            self.calibration = latest
+            self._derived = None
+            self._layout_changed()
             log.info("窗口换成 %dx%d：用本机在这个大小上认出过的位置", w, h)
             self._save_calibration()
             return True
         return False
+
+    def _layout_for(self, count: int, w: int, h: int, base: Calibration) -> Calibration | None:
+        """count 张的标题位置：本机这个窗口大小上认出过的那份，没有就按 base 的卡距推算（先不存）。"""
+        saved = self._layouts.get(count)
+        if saved is not None and tuple(saved.size) == (w, h):
+            return saved
+        candidate = Calibration(_layout_boxes(base.boxes, count), (w, h), guess=True)
+        return candidate if candidate.valid() else None
+
+    def _follow_count(self, count: int, W: int, H: int) -> bool:
+        """整块扫描数出的张数和定位不一样，但没认全、不能校准：标题位置马上按新张数排，认全后再存。"""
+        base = self.calibration if self.calibrated_for(W, H) else Calibration.default(W, H)
+        candidate = self._layout_for(count, W, H, base)
+        if candidate is None:
+            return False
+        self._trial_from = None
+        self._derived = None
+        self.calibration = candidate
+        self._layout_changed()
+        log.info("海克斯卡片数改为 %d 张（整块扫描没认全：按现有卡距排，标题条认全后再存）", count)
+        return True
+
+    def alternate_count(self, w: int, h: int) -> bool:
+        """这局还没认出海克斯、标题条这次没读到卡：下次按另一种张数的位置读（3 ↔ 4）。"""
+        with self._track_lock:
+            if self._trial_from is not None or not self.calibrated_for(w, h):
+                return False
+            cur = self.calibration
+            home = self._layouts.get(cur.count)
+            base = home if home is not None and tuple(home.size) == (w, h) else cur
+            other = self._layout_for(4 if cur.count == 3 else 3, w, h, base)
+            if other is None:
+                return False
+            self.calibration = other
+            self._layout_changed()
+            self._derived = other if other.guess and not base.guess else None
+            if not self._alternating:
+                self._alternating = True
+                log.info("这局还没认出海克斯：标题条在三张、四张的位置之间轮流读%s",
+                         "（另一种张数按现有卡距推算）" if other.guess or cur.guess else "")
+            return True
+
+    def try_other_count(self, w: int, h: int) -> bool:
+        """标题条读到半截名字：先按另一种张数的位置试读，已经在试读则换回并返回 False 交给整块扫描。"""
+        with self._track_lock:
+            if self._trial_from is not None:
+                self._end_trial(revert=True, why="又读到半截名字")
+                return False
+            if not self.calibrated_for(w, h):
+                return False
+            other = 4 if self._n() == 3 else 3
+            candidate = self._layout_for(other, w, h, self.calibration)
+            if candidate is None:
+                return False
+            self._trial_from, self._trial_at = self.calibration, time.monotonic()
+            self._derived = None
+            self.calibration = candidate
+            self._layout_changed()
+            self._garbled_reads = 0
+            log.info("标题条读到半截名字：先按 %d 张的位置试读（现为 %d 张）", other, self._trial_from.count)
+            return True
+
+    def _end_trial(self, revert: bool, why: str = "") -> None:
+        prior, self._trial_from = self._trial_from, None
+        if not revert or prior is None:
+            return
+        if self.calibration is not None and tuple(prior.size) == tuple(self.calibration.size):
+            tried = self._n()
+            self.calibration = prior
+            self._derived = (prior if prior.guess and any(
+                tuple(c.size) == tuple(prior.size) and not c.guess for c in self._layouts.values()
+            ) else None)
+            self._layout_changed()
+            log.info("按 %d 张的位置也没认出卡（%s），换回 %d 张", tried, why, prior.count)
+
+    @property
+    def layout_suspect(self) -> bool:
+        """标题条连续读到多列高置信度但无法匹配的残缺名字（多半是 3/4 张布局错位）。"""
+        return self._garbled_reads >= GARBLED_READS or (
+            self._garbled_reads > 0 and time.monotonic() - self._garbled_since >= GARBLED_HOLD_S)
+
+    def clear_layout_suspect(self) -> None:
+        with self._track_lock:
+            self._garbled_reads = 0
 
     @property
     def non_offer_screen(self) -> bool:
@@ -254,18 +465,22 @@ class AugmentDetector:
     def clear_tracking(self) -> None:
         """离开对局时保留定位校准，丢弃上一局标题与待确认读数。"""
         with self._track_lock:
+            self._end_trial(revert=True, why="对局结束")
+            n = self._n()
             self._last_fp = self._last_result = self._last_window = None
-            self._cells = [None]*3
+            self._cells = [None] * n
             self._stable = None
-            self._pending = [None]*3
+            self._pending = [None] * n
             self._low_match_reads = 0
+            self._garbled_reads = 0
             self._non_offer_until = 0.0
+            self._alternating = False
 
     def set_matcher(self, matcher: NameMatcher) -> None:
         with self._track_lock:
             self.matcher = matcher
             self._last_fp = None
-            self._cells = [None] * 3
+            self._cells = [None] * self._n()
             self._low_match_reads = 0
 
     def invalidate(self) -> None:
@@ -279,33 +494,36 @@ class AugmentDetector:
 
     def confirmed_for(self, w: int, h: int) -> bool:
         with self._track_lock:
-            return self.calibration is not None and tuple(self.calibration.size) == (w, h) and not self.calibration.guess
+            return (self.calibration is not None and tuple(self.calibration.size) == (w, h)
+                    and (not self.calibration.guess or self.calibration is self._derived))
 
     def ensure_calibration(self, w: int, h: int) -> None:
         """这个窗口大小还没校准过：先用本机记住的另一种大小，没有再用默认位置。"""
         with self._track_lock:
             if not self.calibrated_for(w, h):
+                if self._trial_from is not None:
+                    self.calibration = self._trial_from
+                self._trial_from = None
+                self._derived = None
                 if not self._use_saved_size(w, h):
-                    if (self._parked is None and self.calibration is not None
-                            and not self.calibration.guess and tuple(self.calibration.size) != (w, h)):
-                        self._parked = self.calibration
+                    if self._parked is None:
+                        here = self._known_here()
+                        if here is not None and tuple(here[0].size) != (w, h):
+                            self._parked = here
                     self.calibration = Calibration.default(w, h)
-                self._last_fp = None
-                self._cells = [None] * 3
-                self._stable = None
-                self._pending = [None] * 3
-                self._low_match_reads = 0
+                self._layout_changed()
 
     def reset_calibration(self) -> None:
         with self._track_lock:
+            self._trial_from = None
+            self._derived = None
             self.calibration = None
+            self._layouts = {}
             self._spare = self._parked = None
-            self._last_fp = None
-            self._cells = [None] * 3
-            self._stable = None
-            self._pending = [None] * 3
-            self._low_match_reads = 0
+            self._alternating = False
+            self._garbled_reads = 0
             self._non_offer_until = 0.0
+            self._layout_changed()
             if self.calib_path:
                 try:
                     self.calib_path.unlink(missing_ok=True)
@@ -316,12 +534,23 @@ class AugmentDetector:
         # 写盘前再查一次：任何路径都不该把坏几何留在玩家机器上；原子写防写一半损坏（移植 upstream 1.3.1）。
         with self._track_lock:
             if self.calib_path and self.calibration and self.calibration.valid():
-                data = {"boxes": self.calibration.boxes, "size": self.calibration.size}
-                if (self._parked is not None and not self.calibration.guess
-                        and tuple(self._parked.size) != tuple(self.calibration.size)):
-                    self._spare, self._parked = self._parked, None
-                if self._spare is not None and tuple(self._spare.size) != tuple(self.calibration.size):
-                    data["previous"] = {"boxes": self._spare.boxes, "size": self._spare.size}
+                if self._layouts and any(tuple(c.size) != tuple(self.calibration.size) for c in self._layouts.values()):
+                    self._layouts = {}
+                if not self.calibration.guess:
+                    self._layouts[self.calibration.count] = self.calibration
+                layouts = {str(n): {"boxes": c.boxes, "size": c.size} for n, c in sorted(self._layouts.items())}
+                data = {"boxes": self.calibration.boxes, "size": self.calibration.size, "layouts": layouts}
+                parked = self._parked
+                if (parked is not None and not self.calibration.guess
+                        and tuple(parked[0].size) != tuple(self.calibration.size)):
+                    self._spare, self._parked = parked, None
+                spare = self._spare
+                if spare is not None and tuple(spare[0].size) != tuple(self.calibration.size):
+                    data["previous"] = {
+                        "boxes": spare[0].boxes, "size": spare[0].size,
+                        "layouts": {str(n): {"boxes": c.boxes, "size": c.size}
+                                    for n, c in sorted(spare[1].items())},
+                    }
                 try:
                     atomic_write_text(self.calib_path, json.dumps(data))
                 except OSError as e:
@@ -344,8 +573,8 @@ class AugmentDetector:
         H, W = frame.shape[:2]
         if not self.calibrated_for(W, H):
             self._stable = None
-            self._pending = [None]*3
-        x0, y0, x1, y1 = int(BAND[0] * W), int(BAND[1] * H), int(BAND[2] * W), int(BAND[3] * H)
+            self._pending = [None] * self._n()
+        x0, y0, x1, y1 = _band(W, H)
         band = frame[y0:y1, x0:x1]
         scale = detect_scale(band.shape[1])
         lines = self.ocr.detect(fit_width(band, DETECT_MAX_W))
@@ -369,29 +598,36 @@ class AugmentDetector:
                 log.info("拒绝整块识别：匹配列=%d，但不足两个不同海克斯名", len(group))
             return None
         group.sort(key=lambda t: t[0].cx)
-        slots, texts, scores, boxes = self._assign_columns(group, W)
-        if len(group) == 3:
+        count, idx = self._layout_columns(group, W, H)
+        slots, texts, scores, boxes = self._assign_columns(group, W, count, idx)
+        full_row = len(group) == count
+        if full_row:
             if not self._calibrate(group, W, H):
                 return None  # 不发布错误位置，也不污染已确认的校准。
             boxes = self.calibration.pixel_boxes(W, H)
         else:
-            # 整块扫描已经看到卡片，旧条带的空缓存不能遮住这次恢复。
-            self._last_fp = self._last_result = self._last_window = None
-            self._cells = [None] * 3
+            if count != self._n():
+                self._follow_count(count, W, H)
+            else:
+                # 整块扫描已经看到卡片，旧条带的空缓存不能遮住这次恢复。
+                self._last_fp = self._last_result = self._last_window = None
+                self._cells = [None] * self._n()
         self._low_match_reads = 0
+        self._garbled_reads = 0
+        self._non_offer_until = 0.0
         ox, oy = origin
         sboxes = [None if b is None else (b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
         self._observation += 1
-        offer = Offer(slots, texts, scores, sboxes, padded=len(group) == 3,
+        offer = Offer(slots, texts, scores, sboxes, padded=full_row,
                       source="full", observation=self._observation)
-        offer = self._stabilize(offer, [True]*3)
+        offer = self._stabilize(offer, [True] * count)
         log.debug("海克斯OCR source=full observation=%d raw=%r matches=%r scores=%r",
                   offer.observation, texts, slots, scores)
         return offer
 
     @staticmethod
     def _pick_row(hits, H):
-        """同一水平线上、间距像一组海克斯卡的匹配项；避免描述里提到的海克斯名挤掉真卡（移植 upstream 1.3.1）。"""
+        """同一水平线上、间距像一组海克斯卡的匹配项；支持三选一和四选一（移植 upstream 1.3.1）。"""
         best: list = []
         for ln, _, _ in hits:
             row = [t for t in hits if abs(t[0].cy - ln.cy) < 0.03 * H]
@@ -403,9 +639,9 @@ class AugmentDetector:
 
     @staticmethod
     def _fitting_cards(row, H) -> list:
-        """从同一行的匹配里挑间距像一组三选一海克斯卡的几张（2 或 3 张、无重复 ID）。"""
+        """从同一行的匹配里挑间距像一组海克斯卡的几张（4、3 或 2 张、无重复 ID）。"""
         pool = row[:10]  # 已按分数从高到低；同一列的标题和干扰条都在里面
-        for n in (3, 2):
+        for n in (4, 3, 2):
             fits = [c for c in itertools.combinations(pool, n)
                     if len({t[1] for t in c}) == n
                     and AugmentDetector._card_spacing([t[0].cx for t in c], H)]
@@ -430,29 +666,72 @@ class AugmentDetector:
         c = sorted(centers)
         if len(c) >= 3 and AugmentDetector._even(c, H):
             return True
+        if len(c) == 3:
+            gaps = np.diff(c)
+            s = float(min(gaps))
+            return 0.2 * H <= s <= 0.5 * H and abs(float(max(gaps)) / s - 2) <= 0.3
         if len(c) == 2:
             gap = c[1] - c[0]
             if 0.2 * H <= gap <= 0.5 * H:
-                return True  # 相邻两张：和三张齐全时允许的卡距范围一样
+                return True  # 相邻两张：和三/四张齐全时允许的卡距范围一样
             k = gap / (CARD_SPACING_H * H)
-            return round(k) == 2 and abs(k - 2) <= 0.2
+            return round(k) in (2, 3) and abs(k - round(k)) <= 0.2
         return False
 
     @staticmethod
     def _even(centers, H) -> bool:
         """卡片等距、间距像海克斯卡（约 0.34 个窗口高度）。"""
         gaps = np.diff(sorted(centers))
+        if not len(gaps):
+            return False
         mean = float(np.mean(gaps))
         return 0.2 * H <= mean <= 0.5 * H and float(np.max(np.abs(gaps - mean))) <= 0.15 * mean
 
     @staticmethod
-    def _assign_columns(group, W):
-        """把识别到的卡片放进左/中/右三个位置。只有两张时按左右对称推断缺的是哪张。"""
-        slots: list[str | None] = [None, None, None]
-        texts = ["", "", ""]
-        scores = [0.0, 0.0, 0.0]
-        boxes: list = [None, None, None]
-        if len(group) == 3:
+    def _layout_columns(group, W, H) -> tuple[int, list[int] | None]:
+        """判断这一排是三选一还是四选一，以及每张在第几列（移植 upstream 1.1.7）。
+        三选一的卡心在中线与中线±1 个卡距，四选一在中线±0.5、±1.5 个卡距。"""
+        centers = [t[0].cx for t in group]
+        if len(group) == 4:
+            return 4, [0, 1, 2, 3]
+        spacing = None
+        if len(group) == 3 and AugmentDetector._even(centers, H):
+            spacing = (centers[2] - centers[0]) / 2
+        elif len(group) == 3:
+            gaps = np.diff(centers)
+            spacing = float(min(gaps))
+            if not (0.2 * H <= spacing <= 0.5 * H) or abs(float(max(gaps)) / spacing - 2) > 0.3:
+                return 3, None
+        elif len(group) == 2:
+            spacing = CARD_SPACING_H * H
+            k = (centers[1] - centers[0]) / spacing
+            if round(k) not in (1, 2, 3) or abs(k - round(k)) > 0.2:
+                return 3, None
+        if not spacing:
+            return 3, None
+        offsets = [(c - W / 2) / spacing for c in centers]
+
+        def fit(slots):
+            cols = [min(range(len(slots)), key=lambda j: abs(u - slots[j])) for u in offsets]
+            worst = max(abs(u - slots[c]) for u, c in zip(offsets, cols))
+            return (cols, worst) if len(set(cols)) == len(cols) else (None, math.inf)
+
+        _three, err3 = fit([-1.0, 0.0, 1.0])
+        four, err4 = fit([-1.5, -0.5, 0.5, 1.5])
+        if four is not None and err4 < 0.25 and err4 < err3:
+            return 4, four
+        return 3, None
+
+    @staticmethod
+    def _assign_columns(group, W, count: int = 3, idx: list[int] | None = None):
+        """把识别到的卡片放进各列。三选一只有两张时按左右对称推断缺的是哪张；四选一由 _layout_columns 给出。"""
+        slots: list[str | None] = [None] * count
+        texts = [""] * count
+        scores = [0.0] * count
+        boxes: list = [None] * count
+        if idx is not None:
+            pass
+        elif len(group) == 3:
             idx = [0, 1, 2]
         else:
             a, b = group[0][0].cx, group[1][0].cx
@@ -471,10 +750,11 @@ class AugmentDetector:
     @staticmethod
     def _calibration_candidate(group, W, H) -> Calibration:
         centers = [t[0].cx for t in group]
-        spacing = (centers[2] - centers[0]) / 2
+        spacing = (centers[-1] - centers[0]) / (len(centers) - 1)
         th = int(np.median([t[0].h for t in group]))
         cy = float(np.median([t[0].cy for t in group]))
-        half_w = 0.42 * spacing
+        half_w = min(0.42 * spacing, centers[0], W - centers[-1])
+        half_w = max(half_w, 0.25 * spacing) if half_w > 0 else 0.42 * spacing
         half_h = 0.9 * th
         boxes = [((c - half_w) / W, (cy - half_h) / H, (c + half_w) / W, (cy + half_h) / H) for c in centers]
         return Calibration(boxes, (W, H))
@@ -489,13 +769,20 @@ class AugmentDetector:
                 log.warning("拒绝三选一校准：标题区域越界、重叠或顺序错误 boxes=%s @ %dx%d",
                             candidate.boxes, W, H)
             return False
+        before = self._n()
+        self._trial_from = None
+        self._derived = None
         self.calibration = candidate
-        # 定位框变更后不能用旧条带的近似指纹命中旧坐标。
-        self._last_fp = self._last_result = self._last_window = None
-        self._cells = [None] * 3
-        self._low_match_reads = 0
+        if candidate.count != before:
+            self._layout_changed()
+            log.info("海克斯卡片数改为 %d 张", candidate.count)
+        else:
+            # 定位框变更后不能用旧条带的近似指纹命中旧坐标。
+            self._last_fp = self._last_result = self._last_window = None
+            self._cells = [None] * self._n()
+            self._low_match_reads = 0
         self._save_calibration()
-        log.info("已校准三选一标题位置：%s @ %dx%d", candidate.boxes, W, H)
+        log.info("已校准%s标题位置：%s @ %dx%d", "四选一" if candidate.count == 4 else "三选一", candidate.boxes, W, H)
         return True
 
     # ---------- 2. 已校准的轻量检查 ----------
@@ -525,6 +812,7 @@ class AugmentDetector:
         with self._track_lock:
             if not self.calibrated_for(win.width, win.height):
                 return None
+            self._fit_tracking()
             fp = fingerprint(strip)
             now = time.monotonic()
             active = self._last_result is not None
@@ -535,10 +823,12 @@ class AugmentDetector:
                     and not any(self._pending) and not confirming):
                 if self._non_offer_until > 0 and now < self._non_offer_until:
                     self._non_offer_until = now + NON_OFFER_HOLD_S  # 画面没变，还是那个碎片界面
+                if self._trial_from is not None and now - self._trial_at >= TRIAL_S:
+                    self._end_trial(revert=True, why="超时")
                 log.debug("海克斯OCR source=cache observation=%d", self._observation)
                 return replace(self._last_result, source="cache") if self._last_result else None
             if self._last_window != win:
-                self._cells = [None] * 3
+                self._cells = [None] * self._n()
                 self._low_match_reads = 0
             self._last_fp = fp
             self._last_window = win
@@ -552,9 +842,12 @@ class AugmentDetector:
 
     def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
         pb = self.calibration.pixel_boxes(win.width, win.height)
+        n = len(pb)
         region = self.strip_rect(win)
+        if region is None:
+            return None
         sx, sy = region.left-win.left, region.top-win.top
-        rarities = [None]*3
+        rarities = [None] * n
         if self.rarities:
             from .cardframe import classify_card_frames
             rarities = classify_card_frames(strip, pb, strip_origin=(sx, sy), window_height=win.height)
@@ -593,16 +886,37 @@ class AugmentDetector:
         offer = Offer(slots, texts, scores, boxes, padded=True, source="strip", observation=self._observation)
         self.last_read = {"matched": offer.matched(), "fresh": any(fresh),
                           "source": "strip", "observation": self._observation}
+        garbled = sum(1 for i, read in enumerate(fresh) if read and not slots[i]
+                      and len(texts[i].strip()) >= 2 and self._cells[i]["conf"] >= GARBLED_CONF)
         shards = sum(1 for i, read in enumerate(fresh) if read and not slots[i] and _non_offer_title(texts[i]))
         if offer.matched() < 2 and shards >= 2:
             if not self.non_offer_screen:
                 log.info("标题条读到属性碎片界面 %s：不是三选一，%g 秒内不整块扫描", texts, NON_OFFER_HOLD_S)
             self._non_offer_until = now + NON_OFFER_HOLD_S
+            self._garbled_reads = 0
             self.cost["non_offer"] = self.cost.get("non_offer", 0) + 1
-        elif offer.matched() >= 2:
+        elif offer.matched() < 2 and garbled >= 2:
+            self._garbled_reads += 1
+            if self._garbled_reads == 1:
+                self._garbled_since = now
+            if self._garbled_reads == GARBLED_READS:
+                log.info("标题条连续 %d 次只读到半截名字 %s（当前按 %d 张卡读）",
+                         GARBLED_READS, texts, n)
+        elif any(fresh):
+            self._garbled_reads = 0
+        if offer.matched() >= 2:
             self._non_offer_until = 0.0
-        if self.calibration.guess and offer.matched() == 3:
-            self.calibration.guess = False  # 默认位置在本机对上了，存下来
+            if self._trial_from is not None:
+                log.info("换按 %d 张的位置认出了卡（原为 %d 张）", n, self._trial_from.count)
+                self._end_trial(revert=False)
+                if not self.calibration.guess:
+                    self._save_calibration()
+        elif self._trial_from is not None and now - self._trial_at >= TRIAL_S:
+            self._end_trial(revert=True, why="超时")
+            return None
+        if self.calibration.guess and offer.matched() == n:
+            self.calibration.guess = False  # 默认/推算位置在本机对上了，存下来
+            self._derived = None
             self._save_calibration()
         if offer.matched() >= 2:
             if self._low_match_reads:
@@ -622,13 +936,14 @@ class AugmentDetector:
                          self._low_match_reads, self.LOW_MATCH_READS, fresh, offer.matched())
             if self._stable is None or self._low_match_reads >= self.LOW_MATCH_READS:
                 self._stable = None
-                self._pending = [None] * 3
+                self._pending = [None] * n
         return self._last_result
 
     def _stabilize(self, offer: Offer, fresh: list[bool]) -> Offer:
         """单列只采纳连续的新 OCR 观察，短暂读空不重排整组；不无限保留旧卡。"""
-        if self._stable is None:
+        if self._stable is None or len(self._stable.slots) != len(offer.slots):
             self._stable = offer
+            self._pending = [None] * len(offer.slots)
             return offer
         accepted = list(self._stable.slots)
         now = time.monotonic()
@@ -668,7 +983,7 @@ class AugmentDetector:
             cal = self.calibration if self.calibrated_for(w, h) else Calibration.default(w, h)
             pb = cal.pixel_boxes(w, h)
             matched = int(self.last_read.get("matched") or 0)
-        result = {"cards": 0, "labels": [None, None, None],
+        result = {"cards": 0, "labels": [None] * len(pb),
                   "frame": "full" if full else "strip", "width": w, "height": h,
                   "matched": matched}
         if image is None or getattr(image, "ndim", 0) != 3 or image.shape[2] < 3:
@@ -706,7 +1021,7 @@ class AugmentDetector:
             if not self.calibrated_for(win.width, win.height):
                 return None
             pb = self.calibration.pixel_boxes(win.width, win.height)
-        spacing = (pb[2][0] - pb[0][0]) / 2
+        spacing = (pb[-1][0] - pb[0][0]) / max(1, len(pb) - 1)
         title_y = (pb[0][1] + pb[0][3]) / 2 + win.top
         if abs(y - title_y) > 0.35 * win.height:
             return None

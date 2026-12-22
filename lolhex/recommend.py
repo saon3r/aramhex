@@ -376,7 +376,7 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
     elif best.get("sample_warning"):
         advice = tr("advice.sample_best", name=best.get("name"))
     elif len(scored) == len(slots) and all(r["score"] < REROLL_BELOW for r in scored):
-        advice = tr("advice.all_bad", name=best.get("name"))
+        advice = tr("advice.all_bad_four" if len(slots) == 4 else "advice.all_bad", name=best.get("name"))
     else:
         advice = tr("advice.best", name=best.get("name"))
         if passed:
