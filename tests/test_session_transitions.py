@@ -117,11 +117,16 @@ def test_detector_pixel_cache_does_not_reuse_old_screen_coordinates():
     from lolhex.vision.detector import AugmentDetector
     from lolhex.vision.matcher import NameMatcher
     from lolhex.vision.window import Rect
-    det = AugmentDetector(NameMatcher({"1": "虚幻武器"}))
+    det = AugmentDetector(NameMatcher({"1": "虚幻武器", "2": "强化甲", "3": "强化乙"}))
     det.ensure_calibration(1920, 1080)
+    names = ["虚幻武器", "强化甲", "强化乙"]
     class OCR:
+        def __init__(self):
+            self.i = 0
         def recognize(self, image):
-            return "虚幻武器", 1.0
+            name = names[self.i % len(names)]
+            self.i += 1
+            return name, 1.0
     det._ocr = OCR()
     strip = np.zeros((80, 1500, 3), dtype=np.uint8)
     first = det.check_strip(strip, Rect(0, 0, 1920, 1080))

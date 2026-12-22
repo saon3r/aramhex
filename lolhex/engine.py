@@ -320,16 +320,29 @@ class Engine:
 
     # ---------- 数据 ----------
 
+    def on_data_updated(self) -> None:
+        """数据刷新后统一同步头像库、海克斯名字/稀有度、英雄名字表、面板缓存和当前推荐。"""
+        self._load_icons()
+        with self._lock:
+            det = self._detector
+            if det is not None:
+                det.set_matcher(self._augment_matcher())
+                rarities = {aid: a.get("rarity") for aid, a in self.store.augments.items()}
+                if hasattr(det, "set_rarities"):
+                    det.set_rarities(rarities)
+                else:
+                    det.rarities = rarities
+            self._hm = None
+            self._win_rank = None
+            self._panel_cache = (None, None)
+        self._reevaluate()
+
     def _data_loop(self) -> None:
         self._warm_up()
         while not self._stop.is_set():
             try:
                 self.store.refresh()
-                self._load_icons()
-                if self._detector:
-                    self._detector.set_matcher(self._augment_matcher())
-                self._panel_cache = (None, None)
-                self._reevaluate()
+                self.on_data_updated()
             except Exception:
                 log.exception("数据刷新异常")
             try:
@@ -373,11 +386,18 @@ class Engine:
 
     def _build_hero_matcher(self) -> NameMatcher:
         names: dict[str, str | list[str]] = {}
-        foreign = i18n.hero_names(self.settings.game_lang)
-        tw = {} if foreign else i18n.traditional_hero_names()
+        lang = i18n.normalize_lang(self.settings.game_lang)
+        foreign = i18n.hero_names(lang)
+        tw = {} if lang != "zh_CN" else i18n.traditional_hero_names()
         for hid, h in self.store.heroes.items():
-            if foreign:  # 外服：只认那种语言的名字和称号（选人界面写的是名字，开局卡片可能是称号）
-                names[hid] = foreign.get(hid) or []
+            if lang != "zh_CN":  # 外服：只认那种语言的名字和称号（选人界面写的是名字，开局卡片可能是称号）
+                entry = foreign.get(hid)
+                if not entry:
+                    entry = list(dict.fromkeys(
+                        v.strip() for v in (h.get("name_en"), h.get("nick_en"))
+                        if isinstance(v, str) and v.strip()
+                    ))
+                names[hid] = entry or []
                 continue
             names[hid] = h.get("name") or ""
             names[hid + "#nick"] = h.get("nick") or ""
@@ -414,6 +434,7 @@ class Engine:
         h = self.store.heroes.get(hid) or {}
         rank, total = pos.get(hid), len(pos) or None
         return {"hero_id": hid, "name": h.get("name"), "nick": h.get("nick"),
+                "name_en": h.get("name_en"), "nick_en": h.get("nick_en"),
                 "win": (ranks.get(hid) or {}).get("win"), "rank": rank, "total": total,
                 "grade": rank_grade(rank, total)}
 
@@ -761,13 +782,21 @@ class Engine:
         visible = bool(self.state.get("offer"))
         misses = 0  # 刷新动画会短暂缺卡，连续 3 次识别不到才算关闭
         mem_streak = 0
+        consec_errors = 0
+        blank_streak = 0
         while not self._stop.is_set():
             if self.state["phase"] != "ingame":
                 proven = None
                 garbled_n = 0
+                consec_errors = 0
+                blank_streak = 0
+                with self._lock:
+                    if self.state["vision"].get("blank"):
+                        self.state["vision"]["blank"] = False
                 if visible:
                     self._on_offer(None)
                     visible = False
+                    misses = 0
                 if self._detector is not None:
                     self._log_vision_cost(self._detector)
                 capture.release()  # 不在局内就关掉截屏实例：避免 4K 位图常驻内存
@@ -779,6 +808,8 @@ class Engine:
             hwnd = win.find_game_window()
             rect = win.client_rect(hwnd)
             if not rect or not win.is_foreground(hwnd):
+                consec_errors = 0
+                blank_streak = 0
                 self._suppress_cards_notice()
                 self.state["vision"]["status"] = "paused"
                 self._stop.wait(0.5)
@@ -808,74 +839,121 @@ class Engine:
                         if sr is None:
                             continue
                         strip = capture.grab(sr)
-                        offer = det.check_strip(strip, rect)
-                        # 面板证据稍后用这张已有截图算（失败不影响 offer）。
-                        evidence_image, evidence_full = strip, False
-                        evidence_origin = (sr.left - rect.left, sr.top - rect.top)
-                        ran = True
-                        if offer is not None:
-                            proven = (rect.width, rect.height)
-                        # 一直识别不到：整块扫描兜底；这局还没认出过第一次时按 5 秒兜底并在三/四张布局间轮流读，
-                        # 读到半截名字时立刻切另一种张数试读或整块重扫，避免三选一/四选一错位卡住整局。
-                        confirmed = det.confirmed_for(rect.width, rect.height)
-                        if not confirmed:
-                            every = self.settings.bootstrap_interval_s * self.settings.speed_factor
-                        elif proven is not None:
-                            every = 30.0
+                        strip_blank = capture.is_blank(strip)
+                        if strip_blank:
+                            blank_streak += 1
                         else:
-                            every = 5.0
-                        idle = offer is None and not visible
-                        suspect = getattr(det, "layout_suspect", False)
-                        if suspect:
-                            det.clear_layout_suspect()
-                        if (idle and suspect and hasattr(det, "try_other_count")
-                                and getattr(det, "_trial_from", None) is None):
-                            want_try_other = True  # 等面板证据算完再切布局，下一轮 300ms 按新张数试读
-                        elif (idle and suspect and hasattr(det, "try_other_count")
-                              and det.try_other_count(rect.width, rect.height)):
-                            pass
-                        elif idle and suspect and proven is None and garbled_n < 10 and now - last_garbled >= 3.0:
-                            last_full = last_garbled = now
-                            garbled_n += 1
-                            frame = capture.grab(rect)
-                            offer = det.scan_full(frame, (rect.left, rect.top))
-                            evidence_image, evidence_full, evidence_origin = frame, True, None
-                        elif idle and getattr(det, "non_offer_screen", False):
-                            pass  # 属性碎片界面：不是海克斯三选一，不整块扫描
-                        elif idle and now - last_full > every:
-                            last_full = now
-                            frame = capture.grab(rect)
-                            offer = det.scan_full(frame, (rect.left, rect.top))
-                            evidence_image, evidence_full, evidence_origin = frame, True, None
-                        elif idle and proven is None and hasattr(det, "alternate_count"):
-                            want_alternate = True
+                            blank_streak = 0
+                            with self._lock:
+                                self.state["vision"]["blank"] = False
+                        if strip_blank and blank_streak >= 5:
+                            offer = None
+                            ran = True
+                            self._suppress_cards_notice()
+                            with self._lock:
+                                self.state["vision"]["blank"] = True
+                            if visible:
+                                visible = False
+                                misses = 0
+                                self._on_offer(None)
+                        else:
+                            offer = det.check_strip(strip, rect)
+                            # 面板证据稍后用这张已有截图算（失败不影响 offer）。
+                            evidence_image, evidence_full = strip, False
+                            evidence_origin = (sr.left - rect.left, sr.top - rect.top)
+                            ran = True
+                            if offer is not None:
+                                proven = (rect.width, rect.height)
+                            # 一直识别不到：整块扫描兜底；这局还没认出过第一次时按 5 秒兜底并在三/四张布局间轮流读，
+                            # 读到半截名字时立刻切另一种张数试读或整块重扫，避免三选一/四选一错位卡住整局。
+                            confirmed = det.confirmed_for(rect.width, rect.height)
+                            if not confirmed:
+                                every = self.settings.bootstrap_interval_s * self.settings.speed_factor
+                            elif proven is not None:
+                                every = 30.0
+                            else:
+                                every = 5.0
+                            idle = offer is None and not visible
+                            suspect = getattr(det, "layout_suspect", False)
+                            if suspect:
+                                det.clear_layout_suspect()
+                            if (idle and suspect and hasattr(det, "try_other_count")
+                                    and getattr(det, "_trial_from", None) is None):
+                                want_try_other = True  # 等面板证据算完再切布局，下一轮 300ms 按新张数试读
+                            elif (idle and suspect and hasattr(det, "try_other_count")
+                                  and det.try_other_count(rect.width, rect.height)):
+                                pass
+                            elif idle and suspect and proven is None and garbled_n < 10 and now - last_garbled >= 3.0:
+                                last_full = last_garbled = now
+                                garbled_n += 1
+                                frame = capture.grab(rect)
+                                if not capture.is_blank(frame):
+                                    offer = det.scan_full(frame, (rect.left, rect.top))
+                                    evidence_image, evidence_full, evidence_origin = frame, True, None
+                            elif idle and getattr(det, "non_offer_screen", False):
+                                pass  # 属性碎片界面：不是海克斯三选一，不整块扫描
+                            elif idle and now - last_full > every:
+                                last_full = now
+                                frame = capture.grab(rect)
+                                if not capture.is_blank(frame):
+                                    offer = det.scan_full(frame, (rect.left, rect.top))
+                                    evidence_image, evidence_full, evidence_origin = frame, True, None
+                            elif idle and proven is None and hasattr(det, "alternate_count"):
+                                want_alternate = True
                 elif forced or now - last_full >= self.settings.bootstrap_interval_s * self.settings.speed_factor:
                     last_full = now
                     frame = capture.grab(rect)
                     blank = capture.is_blank(frame)
-                    self.state["vision"]["blank"] = blank
-                    offer = None if blank else det.scan_full(frame, (rect.left, rect.top))
-                    if not blank:
+                    if blank:
+                        blank_streak += 1
+                        with self._lock:
+                            self.state["vision"]["blank"] = True
+                        if visible and blank_streak >= 5:
+                            visible = False
+                            misses = 0
+                            self._on_offer(None)
+                        offer = None
+                    else:
+                        blank_streak = 0
+                        with self._lock:
+                            self.state["vision"]["blank"] = False
+                        offer = det.scan_full(frame, (rect.left, rect.top))
                         evidence_image, evidence_full, evidence_origin = frame, True, None
                     ran = True
             except Exception as e:
+                ran = False
                 # 缺识别包：状态给界面，同一语言只警告一次（这是预期情况，不打堆栈）
                 # 后端持续坏掉时别每 300ms 刷一次堆栈：同一原因每局只记一次完整的
                 self._suppress_cards_notice()
                 if self._note_ocr_unavailable(e):
                     log.debug("识别跳过：识别器不可用")
-                elif repr(e) != self._vision_error:
-                    self._vision_error = repr(e)
-                    log.exception("识别异常")
                 else:
-                    log.debug("识别异常（同一原因，已记录）：%s", e)
+                    if repr(e) != self._vision_error:
+                        self._vision_error = repr(e)
+                        log.exception("识别异常")
+                    else:
+                        log.debug("识别异常（同一原因，已记录）：%s", e)
+                    consec_errors += 1
+                    if consec_errors >= 3:
+                        if visible:
+                            visible = False
+                            misses = 0
+                            self._on_offer(None)
+                        capture.release()
+                        self._note_vision_restart()
+                        consec_errors = 0
                 if self._is_memory_error(e):
                     mem_streak += 1
                     self._stop.wait(self.MEMORY_BACKOFF_S[min(mem_streak, len(self.MEMORY_BACKOFF_S)) - 1])
             else:
                 mem_streak = 0
                 if ran:
+                    consec_errors = 0
                     self._clear_ocr_error()  # 能正常扫就说明识别器可用
+                    with self._lock:
+                        if self.state["vision"].get("failing"):
+                            self.state["vision"]["failing"] = False
+                            self._vision_restarts = []
                 if getattr(det, "non_offer_screen", False):
                     # 属性碎片界面同样有三张带金属框的卡：不是布局坏了，不能触发「无法识别」警告
                     self._suppress_cards_notice()

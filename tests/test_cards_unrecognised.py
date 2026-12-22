@@ -100,7 +100,7 @@ def test_raw_matched_count_is_independent_of_publishable_offer(monkeypatch):
 
         def recognize(self, image):
             self.calls += 1
-            return self.values.pop(0), 1.0
+            return (self.values.pop(0) if self.values else ""), 1.0
 
     det = AugmentDetector(NameMatcher({"0": "甲甲", "1": "乙乙", "2": "丙丙"}), ocr=OCR())
     det.ensure_calibration(1920, 1080)
@@ -108,6 +108,9 @@ def test_raw_matched_count_is_independent_of_publishable_offer(monkeypatch):
     strip = np.zeros((det.strip_rect(rect).height, det.strip_rect(rect).width, 3), np.uint8)
     assert det.check_strip(strip, rect) is None          # 1/3 不能发布
     assert det.last_read["matched"] == 1                  # 但原始识别到 1 个标题
+    for _ in range(det.RETRY_MAX):
+        assert det.check_strip(strip, rect) is None
+        assert det.last_read["matched"] == 1
     calls = det.ocr.calls
     assert det.check_strip(strip, rect) is None and det.ocr.calls == calls
     assert det.last_read["matched"] == 1                  # 缓存读数保持真实值
@@ -410,7 +413,9 @@ def _loop_engine(det, clock, steps, monkeypatch, foreground=True, state=None):
 
     def grab(_rect, **kw):
         grabs.append(_rect)
-        return np.zeros((45, 600, 3), np.uint8)
+        img = np.zeros((45, 600, 3), np.uint8)
+        img[:, ::2] = 200
+        return img
 
     monkeypatch.setattr(window, "find_game_window", lambda: 1)
     monkeypatch.setattr(window, "client_rect", lambda _hwnd: state.rect)

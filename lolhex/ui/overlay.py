@@ -337,7 +337,7 @@ def champ_select_summary(cs: dict, show_win: bool = True) -> str:
     bench = sorted(cs.get("bench") or [], key=lambda b: -(b.get("win") or 0))
     items = []
     for b in bench:
-        name = escape(display_hero_name(b.get("hero_id")))
+        name = escape(display_hero_name(b.get("hero_id"), fallback=b.get("name_en")))
         txt = f"{name} {b.get('grade') or ''}"
         if show_win and b.get("win") is not None:
             txt += f" {_pct(b['win'])}"
@@ -347,12 +347,13 @@ def champ_select_summary(cs: dict, show_win: bool = True) -> str:
     if cs.get("cards"):
         cards = sorted(cs["cards"], key=lambda c: -(c.get("win") or 0))
         return tr("champselect.summary.cards") + " " + sep.join(
-            f"{escape(display_hero_name(c.get('hero_id')))} {c.get('grade') or ''}"
+            f"{escape(display_hero_name(c.get('hero_id'), fallback=c.get('name_en')))} {c.get('grade') or ''}"
             f"{' ' + _pct(c.get('win')) if show_win else ''}"
             for c in cards)
     head = tr("champselect.summary.bench")
     if mine:
-        head += tr("champselect.summary.mine", name=escape(display_hero_name(mine.get("hero_id"))),
+        head += tr("champselect.summary.mine",
+                   name=escape(display_hero_name(mine.get("hero_id"), fallback=mine.get("name_en"))),
                    grade=mine.get("grade") or "", win=" " + _pct(my_win) if show_win else "")
     return head + ": " + sep.join(items)
 
@@ -886,9 +887,12 @@ class ControlPanel(QWidget):
             w = self.cands.takeAt(0).widget()
             if w:
                 w.deleteLater()
+        heroes = getattr(getattr(self.engine, "store", None), "heroes", None) or {}
         for c in cands[:5]:
-            b = QPushButton(display_hero_name(c.get("id")))
-            b.clicked.connect(lambda _=False, hid=c.get("id"): (self.engine.set_hero(hid), self.give_back_focus()))
+            cid = c.get("id")
+            fb = c.get("name_en") or (heroes.get(str(cid)) or {}).get("name_en")
+            b = QPushButton(display_hero_name(cid, fallback=fb))
+            b.clicked.connect(lambda _=False, hid=cid: (self.engine.set_hero(hid), self.give_back_focus()))
             self.cands.addWidget(b)
         self.cands.addStretch(1)
 
@@ -928,7 +932,8 @@ class ControlPanel(QWidget):
                 rating.append(tr("stats.winrate", pct=_pct(r["win"])))
             if r.get("pick") is not None:
                 rating.append(tr("stats.pickrate", pct=_pct(r["pick"])))
-            name, title = escape(display_hero_name(hid)), escape(display_hero_title(hid))
+            name = escape(display_hero_name(hid, fallback=h.get("name_en")))
+            title = escape(display_hero_title(hid, fallback=h.get("nick_en")))
             hero_html = (f"<b style='color:#e7c35a;font-size:14px'>{name}</b> {title}"
                          f"<br>{' · '.join(rating)}")
         else:
@@ -952,8 +957,10 @@ class ControlPanel(QWidget):
             top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
             top.sort(key=lambda a: -a["delta"])
             if top:
+                augs = getattr(getattr(self.engine, "store", None), "augments", None) or {}
                 parts.append(tr("augment.recommended_label") + " " + tr("common.list_separator").join(
-                    f"{escape(display_augment_name(a.get('id')))}({a['delta']:+.1f})" for a in top[:5]))
+                    f"{escape(display_augment_name(a.get('id'), fallback=a.get('name_en') or (augs.get(str(a.get('id'))) or {}).get('name_en')))}({a['delta']:+.1f})"
+                    for a in top[:5]))
         vision = snap.get("vision") or {}
         error = vision.get("error") or {}
         if error.get("code") == "ocr_unavailable":
@@ -1041,13 +1048,18 @@ class Overlay:
         self._notify_vision_warnings(snap)  # 三卡零识别：每局一次，恢复不影响事件锁存
         if not getattr(self, "visible", True):
             return
-        if snap.get("vision", {}).get("blank") and not getattr(self, "_blank_warned", False):
-            self._blank_warned = True  # 每次打开软件最多提醒一次
+        vision = snap.get("vision") or {}
+        if not vision.get("blank"):
+            self._blank_warned = False
+        elif not getattr(self, "_blank_warned", False):
+            self._blank_warned = True  # 每次连续黑屏最多提醒一次，恢复后若再次黑屏会重新提醒
             notify = getattr(self, "notify", None)
             if notify:
                 notify(tr("warning.fullscreen"))
-        if snap.get("vision", {}).get("failing") and not getattr(self, "_failing_warned", False):
-            self._failing_warned = True  # 每次打开软件最多提醒一次；日志里有每次出错的原因
+        if not vision.get("failing"):
+            self._failing_warned = False
+        elif not getattr(self, "_failing_warned", False):
+            self._failing_warned = True  # 每次连续异常最多提醒一次，恢复后若再次异常会重新提醒；日志里有原因
             notify = getattr(self, "notify", None)
             if notify:
                 notify(tr("warning.vision_failing"))
@@ -1067,7 +1079,19 @@ class Overlay:
         over_client = client_foreground if source is None else bool(crect) and source == client
         # 标注层置顶：客户端不在前台（切到别的窗口）时隐藏，免得盖在别的程序上
         self.champ.update_from(snap, crect if over_client else None, client or 0)
-        self.autoshot.tick(snap, grect, crect if over_client else None)
+        shot_grect = grect if over_game else None
+        shot_crect = crect if over_client else None
+        shot_ghwnd = (game or 0) if over_game else 0
+        shot_chwnd = (client or 0) if over_client else 0
+        if isinstance(self.autoshot, AutoShot):
+            self.autoshot.tick(snap, shot_grect, shot_crect,
+                               game_hwnd=shot_ghwnd, client_hwnd=shot_chwnd)
+        else:
+            try:
+                self.autoshot.tick(snap, shot_grect, shot_crect,
+                                   game_hwnd=shot_ghwnd, client_hwnd=shot_chwnd)
+            except TypeError:
+                self.autoshot.tick(snap, shot_grect, shot_crect)
         self.panel.target_hwnd = game or client or 0
         self.panel.update_from(snap)
         self.panel.auto_hide(snap.get("phase"), bool(snap.get("champ_select")))

@@ -124,7 +124,10 @@ def test_incomplete_offer_never_claims_all_three(store):
     ev = recommend.evaluate(store, "17", [IDS[0], IDS[1], None])
     assert ev["slots"][2]["verdict"] == "unknown"
     assert tr("advice.sample_all", name="") not in ev["advice"]
-    assert ev["advice"] == tr("advice.sample_best", name=ev["slots"][0]["name"])
+    assert ev["advice"] == (
+        tr("advice.sample_best", name=ev["slots"][0]["name"])
+        + tr("advice.partial_suffix", recognised=2, total=3)
+    )
     assert ev["slots"][0]["sample_warning"] and ev["slots"][1]["sample_warning"]
 
 

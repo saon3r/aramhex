@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import shutil
 import threading
 import time
@@ -123,8 +124,25 @@ def check_manifest(manifest: dict) -> dict:
     return manifest
 
 
+def _validate_stat_row(row) -> bool:
+    """单条胜率统计行：必须含非负整数 games、0 <= wins <= games、有限 [0, 1] 浮点 win_rate。"""
+    if not isinstance(row, dict):
+        return False
+    games = row.get("games")
+    wins = row.get("wins")
+    win_rate = row.get("win_rate")
+    if type(games) is not int or games < 0:
+        return False
+    if type(wins) is not int or not (0 <= wins <= games):
+        return False
+    if not isinstance(win_rate, (int, float)) or isinstance(win_rate, bool):
+        return False
+    wr = float(win_rate)
+    return math.isfinite(wr) and 0.0 <= wr <= 1.0
+
+
 class Dataset:
-    """读进内存的一份数据。构造时逐个文件核对 SHA-256，不对就整份不用。"""
+    """读进内存的一份数据。构造时逐个文件核对 SHA-256 并校验核心统计表，不对就整份不用。"""
 
     def __init__(self, folder: Path, origin: str):
         self.folder, self.origin = Path(folder), origin
@@ -137,7 +155,10 @@ class Dataset:
             p = self.folder / name
             if not p.is_file() or _sha256(p) != f["sha256"]:
                 raise DatasetError(f"{name} 缺失或校验不对")
-        self.meta = _read(self.folder / "meta.json") or {}
+        meta = _read(self.folder / "meta.json")
+        if not isinstance(meta, dict):
+            raise DatasetError("meta.json 无效")
+        self.meta = meta
         self.patch = str(self.manifest.get("patch") or self.meta.get("patch") or "")
         self.snapshot_at = str(self.manifest.get("snapshot_at") or "")
         self.seq = int(self.manifest.get("seq") or 0)  # 数据更新序号
@@ -148,6 +169,33 @@ class Dataset:
         self.revision = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
         self._tables: dict[str, tuple[dict, dict]] = {}
         self._shrink: dict[str, int] = {}
+        self._validate_tables()
+
+    def _validate_tables(self) -> None:
+        """在启用/替换数据集前校验全体（及可用分段）heroes.json 与 hero_augments.json 的结构和数值范围。"""
+        bands: list[str | None] = [None]
+        if self.bands_available():
+            bands.extend(BANDS)
+        for band in bands:
+            prefix = f"bands/{band}/" if band else ""
+            heroes = _read(self.folder / f"{prefix}heroes.json")
+            hero_augs = _read(self.folder / f"{prefix}hero_augments.json")
+            if not isinstance(heroes, dict) or not heroes:
+                raise DatasetError(f"{prefix}heroes.json 无效或为空")
+            for hid, row in heroes.items():
+                if not isinstance(hid, str) or not hid.isascii() or not hid.isdigit():
+                    raise DatasetError(f"{prefix}heroes.json 英雄 ID 无效：{hid!r}")
+                if not _validate_stat_row(row):
+                    raise DatasetError(f"{prefix}heroes.json 英雄 {hid!r} 统计字段无效")
+            if not isinstance(hero_augs, dict):
+                raise DatasetError(f"{prefix}hero_augments.json 无效")
+            for hid, augs in hero_augs.items():
+                if not isinstance(augs, dict):
+                    raise DatasetError(f"{prefix}hero_augments.json 英雄 {hid!r} 无效")
+                for aid, row in augs.items():
+                    if not _validate_stat_row(row):
+                        raise DatasetError(f"{prefix}hero_augments.json 英雄 {hid!r} 海克斯 {aid!r} 统计字段无效")
+            self._tables[band or ""] = (heroes, hero_augs)
 
     def bands_available(self) -> bool:
         return all(f"bands/{b}/heroes.json" in self.manifest["files"] for b in BANDS)
@@ -758,9 +806,9 @@ class PublicStore(DataStore):
             if iid in seen or (style_max and style and per_style.get(style, 0) >= style_max):
                 continue
             meta = self.items.get(iid) or {}
-            name = meta.get("name") or x.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
+            name = metadata._english(meta.get("name")) or metadata._english(x.get("name"))
+            if not name:
+                name = tr("overlay.item_hint.unknown_item", id=iid)
             g, w = x.get("games"), x.get("wins")
             if (g is not None or w is not None) and not (type(g) is int and g > 0 and type(w) is int and 0 <= w <= g):
                 continue

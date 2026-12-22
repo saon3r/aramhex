@@ -34,7 +34,7 @@ class AutoShot:
         self._cs_seen = (0, 0.0)  # (标出来的英雄数, 这个数第一次出现的时间)
         self._busy = False
 
-    def tick(self, snap: dict, game_rect, client_rect) -> None:
+    def tick(self, snap: dict, game_rect, client_rect, *, game_hwnd: int = 0, client_hwnd: int = 0) -> None:
         """浮窗每次刷新时调用：出现新的三选一推荐、或进入选英雄界面，就安排截一张。"""
         if not getattr(self.engine.settings, "debug_mode", False):  # 只在调试模式（debug.txt）下截
             return
@@ -43,7 +43,7 @@ class AutoShot:
             key = tuple(offer.get("slots") or [])
             if key != self._offer_key and any(key):
                 self._offer_key = key
-                self._schedule(game_rect, "offer")
+                self._schedule(game_rect, "offer", game_hwnd)
         elif not offer:
             self._offer_key = None
         cs = snap.get("champ_select")
@@ -54,21 +54,32 @@ class AutoShot:
                 self._cs_seen = (n, now)
             elif n > self._cs_shot and now - self._cs_seen[1] >= CS_STABLE_S:
                 self._cs_shot = n  # 后面又多标出英雄时再截一张
-                self._schedule(client_rect, "champ-select")
+                self._schedule(client_rect, "champ-select", client_hwnd)
         elif not cs:
             self._cs_shot, self._cs_seen = 0, (0, 0.0)
 
-    def _schedule(self, rect, kind: str) -> None:
+    def _schedule(self, rect, kind: str, hwnd: int = 0) -> None:
         if self._busy:
             return
         self._busy = True
-        QTimer.singleShot(SETTLE_MS[kind], lambda: self._open(rect, kind))
+        QTimer.singleShot(SETTLE_MS[kind], lambda: self._open(rect, kind, hwnd))
 
-    def _open(self, rect, kind: str) -> None:
-        self._grab(rect, kind)
+    def _open(self, rect, kind: str, hwnd: int = 0) -> None:
+        self._grab(rect, kind, hwnd)
 
-    def _grab(self, rect, kind: str) -> None:
+    def _grab(self, rect, kind: str, hwnd: int = 0) -> None:
         try:
+            if not getattr(self.engine.settings, "debug_mode", False):
+                log.debug("Auto screenshot cancelled (%s): debug mode disabled", kind)
+                return
+            if hwnd:
+                from ..vision import window
+                if not window.is_foreground(hwnd):
+                    log.debug("Auto screenshot cancelled (%s): window %s no longer foreground", kind, hwnd)
+                    return
+                if window.client_rect(hwnd) != rect:
+                    log.debug("Auto screenshot cancelled (%s): window %s rect changed", kind, hwnd)
+                    return
             import cv2
 
             from ..vision import capture
