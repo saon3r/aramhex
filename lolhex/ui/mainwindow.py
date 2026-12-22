@@ -266,16 +266,20 @@ class MainWindow(QMainWindow):
         l2.addWidget(self.offer_advice)
         grid = QGridLayout()
         self.offer_cards = []
-        for i in range(3):
+        self._offer_frames = []
+        for i in range(4):  # 第 4 格只在四选一时显示
             lab = QLabel()
             lab.setTextFormat(Qt.RichText)
             lab.setWordWrap(True)
             lab.setAlignment(Qt.AlignTop)
-            lab.setMinimumWidth(170)
+            lab.setMinimumWidth(150)
             fr = _card()
             QVBoxLayout(fr).addWidget(lab)
             grid.addWidget(fr, 0, i)
+            if i == 3:
+                fr.hide()
             self.offer_cards.append(lab)
+            self._offer_frames.append(fr)
         l2.addLayout(grid)
         btns = QHBoxLayout()
         b1 = QPushButton(tr("common.rescan"))
@@ -570,14 +574,22 @@ class MainWindow(QMainWindow):
         return "<br>".join(out)
 
     def _render_offer(self, ev, show_win):
+        frames = getattr(self, "_offer_frames", ())
         if not ev:
             self.offer_advice.setText(f"<span style='color:#777'>{tr('offer.none')}</span>")
             for lab in self.offer_cards:
                 lab.setText("")
+            for i, fr in enumerate(frames):
+                fr.setVisible(i < 3)
             return
         pk = recommend.pentakill_text(ev.get("pentakill"))
         self.offer_advice.setText(f"<b style='font-size:15px'>{ev['advice']}</b>"
                                   + (f"<br><span style='color:#c9a0ff'>{escape(pk)}</span>" if pk else ""))
+        show_n = max(3, len(ev["slots"]))
+        for i, fr in enumerate(frames):
+            fr.setVisible(i < show_n)
+        for lab in self.offer_cards[len(ev["slots"]):]:
+            lab.setText("")
         for lab, r in zip(self.offer_cards, ev["slots"]):
             v, col = verdict_label(r.get("verdict"))
             if r.get("verdict") == "best" and r.get("sample_warning"):

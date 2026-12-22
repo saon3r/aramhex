@@ -98,6 +98,7 @@ class CardFailureTracker:
         self.fired = False
         self.observations = 0
         self.since: float | None = None
+        self._miss_streak = 0
 
     def new_game(self) -> None:
         self.fired = False
@@ -106,15 +107,25 @@ class CardFailureTracker:
     def reset(self) -> None:
         self.observations = 0
         self.since = None
+        self._miss_streak = 0
 
     def unfire(self) -> None:
         """相位已经结束，这次触发没发布出去：不占用本局唯一的一次提示。"""
         self.fired = False
 
-    def observe(self, now: float, *, cards: int, matched: int) -> dict:
-        if cards < 3 or matched > 0:
+    def observe(self, now: float, *, cards: int, matched: int, alternating: bool = False) -> dict:
+        if matched > 0:
             self.reset()
             return {"active": False, "fired": False, "observations": 0, "elapsed": 0.0}
+        if cards < 3:
+            self._miss_streak += 1
+            if alternating and self.since is not None and self._miss_streak < 2:
+                # 3↔4 轮流读时，隔一轮切到另一种张数看不到卡框；等两轮都没看到才清零。
+                return {"active": False, "fired": False,
+                        "observations": self.observations, "elapsed": max(0.0, now - self.since)}
+            self.reset()
+            return {"active": False, "fired": False, "observations": 0, "elapsed": 0.0}
+        self._miss_streak = 0
         if self.since is None:
             self.since = now
         self.observations = min(self.observations + 1, self.MAX_OBSERVATIONS)
@@ -261,7 +272,7 @@ class Engine:
     def correct_slot(self, index: int, augment_id: str | None) -> None:
         with self._lock:
             offer = self.state.get("offer")
-            if not offer or not 0 <= index < 3:
+            if not offer or not 0 <= index < len(offer["slots"]):
                 return
             offer["slots"][index] = augment_id
             offer["corrected"] = True
@@ -615,7 +626,7 @@ class Engine:
             if self.state["vision"].get("cards_unrecognised"):
                 self.state["vision"]["cards_unrecognised"] = None
 
-    def _on_card_evidence(self, evidence: dict, rect, now: float) -> None:
+    def _on_card_evidence(self, evidence: dict, rect, now: float, *, alternating: bool = False) -> None:
         """一次真实捕获的面板证据 → 当前提示与每局一次的托盘事件；不认字、不截图。"""
         size = (rect.width, rect.height)
         if self._last_vision_rect is not None and self._last_vision_rect != size:
@@ -623,7 +634,7 @@ class Engine:
         self._last_vision_rect = size
         matched = max(0, int(evidence.get("matched") or 0))
         cards = max(0, int(evidence.get("cards") or 0))
-        status = self._card_failure.observe(now, cards=cards, matched=matched)
+        status = self._card_failure.observe(now, cards=cards, matched=matched, alternating=alternating)
         notice = None
         if status["active"]:
             notice = {"observations": status["observations"],
@@ -653,7 +664,8 @@ class Engine:
                         event["width"], event["height"])
 
     def _publish_card_evidence(self, det, image, rect, hwnd, now: float, *,
-                               full: bool, origin: tuple[int, int] | None) -> None:
+                               full: bool, origin: tuple[int, int] | None,
+                               alternating: bool = False) -> None:
         """扫描完成后的面板证据：先重查前台/几何，再算像素，最后才允许提示。
 
         证据只是诊断：任何异常都按“未知”处理并撤掉候选，绝不影响已经识别成功的
@@ -679,7 +691,7 @@ class Engine:
                 log.exception("卡面证据异常")
             return
         try:
-            self._on_card_evidence(evidence, rect, now)
+            self._on_card_evidence(evidence, rect, now, alternating=alternating)
         except Exception:  # 提示逻辑坏掉不能拖垮识别线程
             log.exception("卡面证据处理异常")
 
@@ -743,11 +755,16 @@ class Engine:
         except Exception:
             pass
         last_full = last_strip = 0.0
+        last_garbled = float("-inf")
+        garbled_n = 0
+        proven = None  # 这局在当前窗口尺寸上已认出过三选一/四选一
         visible = bool(self.state.get("offer"))
         misses = 0  # 刷新动画会短暂缺卡，连续 3 次识别不到才算关闭
         mem_streak = 0
         while not self._stop.is_set():
             if self.state["phase"] != "ingame":
+                proven = None
+                garbled_n = 0
                 if visible:
                     self._on_offer(None)
                     visible = False
@@ -774,11 +791,15 @@ class Engine:
                             game_lang=self.settings.game_lang)
             det = self._detector
             det.ensure_calibration(rect.width, rect.height)
+            if proven is not None and proven != (rect.width, rect.height):
+                proven = None  # 换过窗口尺寸：换回来也要等重新认出才停止轮流试读
             now = time.monotonic()
             forced = self._rescan.is_set()
             self._rescan.clear()
             offer, ran = None, False
             evidence_image, evidence_full, evidence_origin = None, False, None
+            want_alternate = False
+            want_try_other = False
             try:
                 if det.calibrated_for(rect.width, rect.height) and not forced:
                     if now - last_strip >= self.settings.scan_interval_ms / 1000 * self.settings.speed_factor:
@@ -792,15 +813,42 @@ class Engine:
                         evidence_image, evidence_full = strip, False
                         evidence_origin = (sr.left - rect.left, sr.top - rect.top)
                         ran = True
-                        # 一直识别不到：整块扫描一次，防止卡片位置变了；
-                        # 还在用默认位置时照常按 bootstrap 间隔扫，本机校准过就 30 秒一次
+                        if offer is not None:
+                            proven = (rect.width, rect.height)
+                        # 一直识别不到：整块扫描兜底；这局还没认出过第一次时按 5 秒兜底并在三/四张布局间轮流读，
+                        # 读到半截名字时立刻切另一种张数试读或整块重扫，避免三选一/四选一错位卡住整局。
                         confirmed = det.confirmed_for(rect.width, rect.height)
-                        every = 30 if confirmed else self.settings.bootstrap_interval_s * self.settings.speed_factor
-                        if offer is None and not visible and not getattr(det, "non_offer_screen", False) and now - last_full > every:
+                        if not confirmed:
+                            every = self.settings.bootstrap_interval_s * self.settings.speed_factor
+                        elif proven is not None:
+                            every = 30.0
+                        else:
+                            every = 5.0
+                        idle = offer is None and not visible
+                        suspect = getattr(det, "layout_suspect", False)
+                        if suspect:
+                            det.clear_layout_suspect()
+                        if (idle and suspect and hasattr(det, "try_other_count")
+                                and getattr(det, "_trial_from", None) is None):
+                            want_try_other = True  # 等面板证据算完再切布局，下一轮 300ms 按新张数试读
+                        elif (idle and suspect and hasattr(det, "try_other_count")
+                              and det.try_other_count(rect.width, rect.height)):
+                            pass
+                        elif idle and suspect and proven is None and garbled_n < 10 and now - last_garbled >= 3.0:
+                            last_full = last_garbled = now
+                            garbled_n += 1
+                            frame = capture.grab(rect)
+                            offer = det.scan_full(frame, (rect.left, rect.top))
+                            evidence_image, evidence_full, evidence_origin = frame, True, None
+                        elif idle and getattr(det, "non_offer_screen", False):
+                            pass  # 属性碎片界面：不是海克斯三选一，不整块扫描
+                        elif idle and now - last_full > every:
                             last_full = now
                             frame = capture.grab(rect)
                             offer = det.scan_full(frame, (rect.left, rect.top))
                             evidence_image, evidence_full, evidence_origin = frame, True, None
+                        elif idle and proven is None and hasattr(det, "alternate_count"):
+                            want_alternate = True
                 elif forced or now - last_full >= self.settings.bootstrap_interval_s * self.settings.speed_factor:
                     last_full = now
                     frame = capture.grab(rect)
@@ -828,15 +876,24 @@ class Engine:
                 mem_streak = 0
                 if ran:
                     self._clear_ocr_error()  # 能正常扫就说明识别器可用
-                if evidence_image is not None:
+                if getattr(det, "non_offer_screen", False):
+                    # 属性碎片界面同样有三张带金属框的卡：不是布局坏了，不能触发「无法识别」警告
+                    self._suppress_cards_notice()
+                elif evidence_image is not None:
                     self._publish_card_evidence(det, evidence_image, rect, hwnd, now,
-                                                full=evidence_full, origin=evidence_origin)
+                                                full=evidence_full, origin=evidence_origin,
+                                                alternating=bool(getattr(det, "_alternating", False)))
+                if want_try_other:
+                    det.try_other_count(rect.width, rect.height)
+                elif want_alternate:
+                    det.alternate_count(rect.width, rect.height)
             self.state["vision"].update(status="scanning", calibrated=det.confirmed_for(rect.width, rect.height))
             if ran:
                 self.state["vision"]["last_scan"] = time.time()
                 try:  # 评估出错（数据有怪值等）只记日志，识别线程照常跑，不能整局停掉
                     if offer is not None:
                         misses = 0
+                        proven = (rect.width, rect.height)
                         if not visible:
                             self._save_offer_shot(rect)  # 趁浮窗还没画上去
                         visible = True
@@ -900,7 +957,7 @@ class Engine:
             if self.state["phase"] != "ingame":
                 return  # 这帧识别完成时已经退出对局，不再发布旧卡片。
             slots = list(offer.slots)
-            if prev and prev.get("corrected"):
+            if prev and prev.get("corrected") and len(prev["slots"]) == len(slots):
                 slots = [s or p for s, p in zip(slots, prev["slots"])]
             if prev and prev["slots"] == slots:
                 # 卡片内容不变也可能移动或切换分辨率：保留评分，更新绘制坐标。
