@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.11
+
+- **Recognition reliability & recovery:**
+  - Fixed a bug where repeated screen-capture or scan errors inside the recognition loop logged errors forever without clearing stale badges, releasing the screen-capture handle, or surfacing the *"Recognition encountered repeated errors"* warning; the warning now also resets cleanly once capture recovers.
+  - Added blank-capture detection on the calibrated fast-scan path (after 5 consecutive black frames) so switching League into exclusive fullscreen mid-game clears stale badges and shows the borderless-window notice immediately instead of silently stopping recognition.
+  - Fixed a sticky stat-shard pause where switching directly from a Stat Shard screen to an augment screen could suppress fallback scans for up to 15 seconds.
+  - Added bounded prompt retries (up to 3) on stationary card screens when only 1 card is recognised or card frames are visible, so missed titles recover within ~1 second instead of waiting 30 seconds.
+  - Rejected duplicate augment IDs in the fast strip reader so a garbled OCR read cannot publish two identical cards or save a bad layout calibration.
+- **Data validation, manual updates & English localisation:**
+  - Validated downloaded stats tables (`heroes.json`, `hero_augments.json`, and skill bands) before swapping them in so a malformed remote file cannot overwrite working local stats.
+  - Clicking **Update** on a new-stats notification now immediately refreshes the live augment matcher, card rarities, champion matcher, and on-screen advice without needing an app restart.
+  - New champions and augments downloaded from CommunityDragon now display and match by their English names in champion select, the main window, and tooltips instead of showing numeric placeholders.
+  - Removed offline Chinese item-name leaks in *Weapon of Destiny* item hints (showing `Item #<id>` when no English name is available), noted partial recognitions in the recommendation line (e.g. *only 2 of 3 cards recognised*), and pointed the **Help** link at this fork's README.
+- **Privacy hardening:**
+  - Debug-mode automatic screenshots now re-verify that debug mode is still enabled and League is still the active foreground window at the same coordinates right before capturing.
+
 ## 1.1.10
 
 - Added full **4-card augment choice** support (which went live on 17 December):

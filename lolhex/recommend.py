@@ -390,6 +390,9 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
         advice += tr("advice.hero_insufficient_suffix")
     if not hero_id:
         advice += tr("advice.no_hero_suffix")
+    recognised = sum(1 for a in slots if a)
+    if best is not None and 0 < recognised < len(slots):
+        advice += tr("advice.partial_suffix", recognised=recognised, total=len(slots))
 
     pentakill = pentakill_rates(store, hero_id) if any(a in PENTAKILL for a in slots if a) else None
     return {

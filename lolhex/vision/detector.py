@@ -216,7 +216,7 @@ class AugmentDetector:
         self.calib_path = calib_path
         self._ocr = ocr
         self.game_lang = game_lang
-        self.rarities = rarities or {}
+        self.rarities = dict(rarities or {})
         self.calibration: Calibration | None = None
         self._last_fp: np.ndarray | None = None
         self._last_result: Offer | None = None
@@ -225,6 +225,8 @@ class AugmentDetector:
         self._stable: Offer | None = None
         self._pending: list[dict | None] = [None] * 3
         self._low_match_reads = 0  # 已稳定后，有限次数的真实低识别批次；指纹缓存空值不算。
+        self._retry_reads = 0      # 无有效结果但画面疑似有卡时，静止画面下已执行的立即重试次数。
+        self._retry_wanted = False
         self._garbled_reads = 0    # 连续几次标题条只读到半截名字（三选一/四选一错位时快速切换）
         self._garbled_since = 0.0
         self._non_offer_until = 0.0  # 标题条读到属性碎片界面：这之前不当三选一、不兜底整块扫描
@@ -260,6 +262,9 @@ class AugmentDetector:
         self._cells, self._pending = [None] * n, [None] * n
         self._stable = None
         self._low_match_reads = 0
+        self._retry_reads = 0
+        self._retry_wanted = False
+        self._non_offer_until = 0.0
 
     def _fit_tracking(self) -> None:
         """保证各列跟踪状态长度与当前定位张数一致。"""
@@ -472,6 +477,8 @@ class AugmentDetector:
             self._stable = None
             self._pending = [None] * n
             self._low_match_reads = 0
+            self._retry_reads = 0
+            self._retry_wanted = False
             self._garbled_reads = 0
             self._non_offer_until = 0.0
             self._alternating = False
@@ -482,6 +489,17 @@ class AugmentDetector:
             self._last_fp = None
             self._cells = [None] * self._n()
             self._low_match_reads = 0
+            self._retry_reads = 0
+            self._retry_wanted = False
+
+    def set_rarities(self, rarities: dict[str, str] | None) -> None:
+        with self._track_lock:
+            self.rarities = dict(rarities or {})
+            self._last_fp = None
+            self._cells = [None] * self._n()
+            self._low_match_reads = 0
+            self._retry_reads = 0
+            self._retry_wanted = False
 
     def invalidate(self) -> None:
         """手动要求重新识别：清空标题条指纹缓存。"""
@@ -613,6 +631,8 @@ class AugmentDetector:
                 self._last_fp = self._last_result = self._last_window = None
                 self._cells = [None] * self._n()
         self._low_match_reads = 0
+        self._retry_reads = 0
+        self._retry_wanted = False
         self._garbled_reads = 0
         self._non_offer_until = 0.0
         ox, oy = origin
@@ -781,6 +801,8 @@ class AugmentDetector:
             self._last_fp = self._last_result = self._last_window = None
             self._cells = [None] * self._n()
             self._low_match_reads = 0
+            self._retry_reads = 0
+            self._retry_wanted = False
         self._save_calibration()
         log.info("已校准%s标题位置：%s @ %dx%d", "四选一" if candidate.count == 4 else "三选一", candidate.boxes, W, H)
         return True
@@ -793,9 +815,10 @@ class AugmentDetector:
             if not self.calibrated_for(win.width, win.height):
                 return None
             pb = self.calibration.pixel_boxes(win.width, win.height)
+            has_rarities = bool(self.rarities)
         x0, y0 = min(b[0] for b in pb), min(b[1] for b in pb)
         x1, y1 = max(b[2] for b in pb), max(b[3] for b in pb)
-        if self.rarities:
+        if has_rarities:
             from .cardframe import frame_strip_bounds
             bounds = frame_strip_bounds(pb, win.height)
             if bounds:
@@ -806,22 +829,32 @@ class AugmentDetector:
     RECHECK_SECONDS = 5.0
     PENDING_SECONDS = 0.9
     LOW_MATCH_READS = 3  # 已稳定后，最多容忍三个真实低识别批次；之后才算卡片消失。
+    RETRY_MAX = 3        # 无有效结果但画面疑似有卡时，静止画面下最多立即重试的次数。
 
     def check_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
-        """strip 为 strip_rect 截图。画面没变化时直接复用上次结果（确认失败期间除外）。"""
+        """strip 为 strip_rect 截图。画面没变化时直接复用上次结果（确认失败/立即重试期间除外）。"""
         with self._track_lock:
             if not self.calibrated_for(win.width, win.height):
                 return None
             self._fit_tracking()
             fp = fingerprint(strip)
             now = time.monotonic()
+            changed = self._last_window != win or fp_changed(self._last_fp, fp)
+            if changed:
+                self._retry_reads = 0
+                self._retry_wanted = False
             active = self._last_result is not None
             confirming = self._stable is not None and 0 < self._low_match_reads < self.LOW_MATCH_READS
+            retrying = (not changed and not active and not confirming
+                        and self._retry_wanted and self._retry_reads < self.RETRY_MAX
+                        and not self.non_offer_screen)
             due = any(c is None for c in self._cells) or (active and any(
-                now-c["at"] >= self.RECHECK_SECONDS for c in self._cells))
-            if (self._last_window == win and not fp_changed(self._last_fp, fp) and not due
-                    and not any(self._pending) and not confirming):
-                if self._non_offer_until > 0 and now < self._non_offer_until:
+                now - c["at"] >= self.RECHECK_SECONDS for c in self._cells))
+            if (not changed and not due and not any(self._pending)
+                    and not confirming and not retrying):
+                if (self._non_offer_until > 0 and now < self._non_offer_until
+                        and sum(1 for c in self._cells
+                                if c is not None and not c["aid"] and _non_offer_title(c["text"])) >= 2):
                     self._non_offer_until = now + NON_OFFER_HOLD_S  # 画面没变，还是那个碎片界面
                 if self._trial_from is not None and now - self._trial_at >= TRIAL_S:
                     self._end_trial(revert=True, why="超时")
@@ -830,23 +863,25 @@ class AugmentDetector:
             if self._last_window != win:
                 self._cells = [None] * self._n()
                 self._low_match_reads = 0
+            if retrying:
+                self._retry_reads += 1
             self._last_fp = fp
             self._last_window = win
             t0, c0 = time.perf_counter(), time.thread_time()
             try:
-                return self._read_strip(strip, win)
+                return self._read_strip(strip, win, retrying=retrying)
             finally:
                 self.cost["strip"] += 1
                 self.cost["strip_s"] += time.perf_counter() - t0
                 self.cost["strip_cpu"] += time.thread_time() - c0
 
-    def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
+    def _read_strip(self, strip: np.ndarray, win: Rect, *, retrying: bool = False) -> Offer | None:
         pb = self.calibration.pixel_boxes(win.width, win.height)
         n = len(pb)
         region = self.strip_rect(win)
         if region is None:
             return None
-        sx, sy = region.left-win.left, region.top-win.top
+        sx, sy = region.left - win.left, region.top - win.top
         rarities = [None] * n
         if self.rarities:
             from .cardframe import classify_card_frames
@@ -855,14 +890,21 @@ class AugmentDetector:
         texts, scores, boxes, fresh = [], [], [], []
         now = time.monotonic()
         confirming = self._stable is not None and 0 < self._low_match_reads < self.LOW_MATCH_READS
+        prev_counts: dict[str, int] = {}
+        if retrying or confirming:
+            for c in self._cells:
+                if c is not None and c["aid"]:
+                    prev_counts[c["aid"]] = prev_counts.get(c["aid"], 0) + 1
         for i, (x0, y0, x1, y1) in enumerate(pb):
             crop = strip[y0 - sy:y1 - sy, x0 - sx:x1 - sx]
             fp = fingerprint(crop)
             old = self._cells[i]
-            # 确认期间绕开像素缓存，只重读上一批没认出来的列；其余列沿用读数。
+            # 确认或立即重试期间绕开像素缓存，只重读上一批没认出或重复命中的列；其余列沿用读数。
+            retry_col = ((confirming or retrying) and old is not None
+                         and (old["aid"] is None or prev_counts.get(old["aid"], 0) > 1))
             read = (old is None or fp_changed(old["fp"], fp) or self._pending[i] is not None
-                    or (self._last_result is not None and now-old["at"] >= self.RECHECK_SECONDS)
-                    or (confirming and old is not None and old["aid"] is None))
+                    or (self._last_result is not None and now - old["at"] >= self.RECHECK_SECONDS)
+                    or retry_col)
             if read:
                 scale = REC_HEIGHT / max(1, crop.shape[0])
                 txt, conf = self.ocr.recognize(_resize(crop, scale))
@@ -884,27 +926,44 @@ class AugmentDetector:
         if any(fresh):
             self._observation += 1
         offer = Offer(slots, texts, scores, boxes, padded=True, source="strip", observation=self._observation)
-        self.last_read = {"matched": offer.matched(), "fresh": any(fresh),
+        distinct = len({aid for aid in slots if aid})
+        has_duplicate = distinct < offer.matched()
+        valid_offer = distinct >= 2 and not has_duplicate
+        self.last_read = {"matched": distinct, "fresh": any(fresh),
                           "source": "strip", "observation": self._observation}
+        if has_duplicate and any(fresh):
+            if now - getattr(self, "_strip_duplicate_rejected_at", float("-inf")) >= 60:
+                self._strip_duplicate_rejected_at = now
+                log.info("拒绝标题条识别：出现重复海克斯名 slots=%r（匹配=%d 不同=%d）",
+                         slots, offer.matched(), distinct)
+            else:
+                log.debug("拒绝标题条识别：出现重复海克斯名 slots=%r", slots)
         garbled = sum(1 for i, read in enumerate(fresh) if read and not slots[i]
                       and len(texts[i].strip()) >= 2 and self._cells[i]["conf"] >= GARBLED_CONF)
-        shards = sum(1 for i, read in enumerate(fresh) if read and not slots[i] and _non_offer_title(texts[i]))
-        if offer.matched() < 2 and shards >= 2:
-            if not self.non_offer_screen:
-                log.info("标题条读到属性碎片界面 %s：不是三选一，%g 秒内不整块扫描", texts, NON_OFFER_HOLD_S)
-            self._non_offer_until = now + NON_OFFER_HOLD_S
-            self._garbled_reads = 0
-            self.cost["non_offer"] = self.cost.get("non_offer", 0) + 1
-        elif offer.matched() < 2 and garbled >= 2:
-            self._garbled_reads += 1
-            if self._garbled_reads == 1:
-                self._garbled_since = now
-            if self._garbled_reads == GARBLED_READS:
-                log.info("标题条连续 %d 次只读到半截名字 %s（当前按 %d 张卡读）",
-                         GARBLED_READS, texts, n)
+        shards = sum(1 for i in range(n) if not slots[i] and _non_offer_title(texts[i]))
+        if not valid_offer and shards >= 2:
+            if any(fresh):
+                if not self.non_offer_screen:
+                    log.info("标题条读到属性碎片界面 %s：不是三选一，%g 秒内不整块扫描", texts, NON_OFFER_HOLD_S)
+                self._non_offer_until = now + NON_OFFER_HOLD_S
+                self._garbled_reads = 0
+                self.cost["non_offer"] = self.cost.get("non_offer", 0) + 1
+            elif self._non_offer_until > 0 and now < self._non_offer_until:
+                self._non_offer_until = now + NON_OFFER_HOLD_S
         elif any(fresh):
-            self._garbled_reads = 0
-        if offer.matched() >= 2:
+            self._non_offer_until = 0.0
+            if not valid_offer and garbled >= 2:
+                self._garbled_reads += 1
+                if self._garbled_reads == 1:
+                    self._garbled_since = now
+                if self._garbled_reads == GARBLED_READS:
+                    log.info("标题条连续 %d 次只读到半截名字 %s（当前按 %d 张卡读）",
+                             GARBLED_READS, texts, n)
+            else:
+                self._garbled_reads = 0
+        else:
+            self._non_offer_until = 0.0
+        if valid_offer:
             self._non_offer_until = 0.0
             if self._trial_from is not None:
                 log.info("换按 %d 张的位置认出了卡（原为 %d 张）", n, self._trial_from.count)
@@ -914,16 +973,19 @@ class AugmentDetector:
         elif self._trial_from is not None and now - self._trial_at >= TRIAL_S:
             self._end_trial(revert=True, why="超时")
             return None
-        if self.calibration.guess and offer.matched() == n:
+        if self.calibration.guess and valid_offer and distinct == n:
             self.calibration.guess = False  # 默认/推算位置在本机对上了，存下来
             self._derived = None
             self._save_calibration()
-        if offer.matched() >= 2:
+        if valid_offer:
             if self._low_match_reads:
                 log.info("三选一跟踪恢复：低命中新观察=%d 本轮重读=%s", self._low_match_reads, fresh)
             self._low_match_reads = 0
+            self._retry_reads = 0
+            self._retry_wanted = False
             self._last_result = self._stabilize(offer, fresh)
         else:
+            had_stable = self._stable is not None
             self._last_result = None
             for i, read in enumerate(fresh):
                 if read:
@@ -933,10 +995,18 @@ class AugmentDetector:
             if self._stable is not None and any(fresh):
                 self._low_match_reads += 1
                 log.info("三选一跟踪待确认：低命中新观察=%d/%d 本轮重读=%s 命中=%d",
-                         self._low_match_reads, self.LOW_MATCH_READS, fresh, offer.matched())
+                         self._low_match_reads, self.LOW_MATCH_READS, fresh, distinct)
             if self._stable is None or self._low_match_reads >= self.LOW_MATCH_READS:
                 self._stable = None
                 self._pending = [None] * n
+            if (not had_stable and self._last_result is None and self._stable is None
+                    and not self.non_offer_screen
+                    and (distinct == 1 or has_duplicate or sum(1 for r in rarities if r) >= 2)):
+                self._retry_wanted = self._retry_reads < self.RETRY_MAX
+            else:
+                self._retry_wanted = False
+                if self.non_offer_screen:
+                    self._retry_reads = 0
         return self._last_result
 
     def _stabilize(self, offer: Offer, fresh: list[bool]) -> Offer:

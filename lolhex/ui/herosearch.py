@@ -19,8 +19,10 @@ def hero_completer(store, parent=None) -> tuple[QCompleter, dict[str, str]]:
     有英文别名时显示"Twisted Fate the Card Master (TwistedFate, TF)"；按包含关系匹配
     名字、称号、英文/拼音关键词，以及中文别名（中文只在匹配里，不显示）。"""
     rows, names = [], {}
-    for hid in store.heroes:
-        base = " ".join(t for t in (display_hero_name(hid), display_hero_title(hid)) if t)
+    for hid, h in store.heroes.items():
+        h = h or {}
+        base = " ".join(t for t in (display_hero_name(hid, fallback=h.get("name_en")),
+                                    display_hero_title(hid, fallback=h.get("nick_en"))) if t)
         extra = [t for t in store.hero_terms(hid) if t.lower() not in base.lower()]
         english = [t for t in extra if t.isascii()]
         key = " ".join([base, *extra])

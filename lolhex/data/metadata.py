@@ -325,26 +325,25 @@ def _display_key(value) -> str:
     return str(value).strip()
 
 
-def display_hero_name(hero_id: str | int) -> str:
-    """英文英雄名；未知 ID 返回 'Champion <id>'，绝不返回中文或内部 key。"""
+def display_hero_name(hero_id: str | int, fallback: str | None = None) -> str:
+    """英文英雄名；优先内置表，其次已下载英文名 fallback，最后 'Champion <id>'，绝不返回中文或内部 key。"""
     key = _display_key(hero_id)
     names = _row("heroes", key).get("en_US")
-    if isinstance(names, list) and names:
-        return _english(names[0]) or (f"Champion {key}" if key else "Champion")
-    return f"Champion {key}" if key else "Champion"
+    bundled = _english(names[0]) if isinstance(names, list) and names else ""
+    return bundled or _english(fallback) or (f"Champion {key}" if key else "Champion")
 
 
-def display_hero_title(hero_id: str | int) -> str:
-    """英文称号（'the Dark Child'）；未知 ID 返回空串（不重复占位名）。"""
+def display_hero_title(hero_id: str | int, fallback: str | None = None) -> str:
+    """英文称号（'the Dark Child'）；未知 ID 优先用有效英文 fallback，否则空串（不重复占位名）。"""
     key = _display_key(hero_id)
     names = _row("heroes", key).get("en_US")
-    if isinstance(names, list) and len(names) > 1:
-        return _english(names[1])
-    return ""
+    bundled = _english(names[1]) if isinstance(names, list) and len(names) > 1 else ""
+    return bundled or _english(fallback)
 
 
-def display_augment_name(augment_id: str | int) -> str:
-    """英文海克斯名；未知 ID 返回 'Augment <id>'，绝不返回中文或内部 key。"""
+def display_augment_name(augment_id: str | int, fallback: str | None = None) -> str:
+    """英文海克斯名；优先内置表，其次已下载英文名 fallback，最后 'Augment <id>'，绝不返回中文或内部 key。"""
     key = _display_key(augment_id)
     return (_english(_row("augments", key).get("en_US"))
+            or _english(fallback)
             or (f"Augment {key}" if key else "Augment"))

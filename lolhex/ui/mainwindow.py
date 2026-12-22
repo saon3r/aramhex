@@ -48,12 +48,54 @@ def rarity_label(code) -> str:
     return tr(f"rarity.{code}") if code in RARITIES else ""
 
 
-def augment_name(aid) -> str:
-    """海克斯英文名（按 ID 查 metadata）；五杀乐队那四个保持「强化 Q/W/E/R」附注。"""
-    key = "" if aid is None else str(aid)
+def _clean_english(value) -> str:
+    """下载元数据里的英文显示名校验：非空、非内部 key、不含 CJK 或全角符号。"""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or text.lower().startswith(("aram_", "game_", "lol_", "kiwi_")):
+        return ""
+    for ch in text:
+        o = ord(ch)
+        if (0x3400 <= o <= 0x9FFF or 0xF900 <= o <= 0xFAFF
+                or 0x3040 <= o <= 0x30FF or 0xAC00 <= o <= 0xD7AF
+                or o == 0x3000 or 0xFF00 <= o <= 0xFFEF):
+            return ""
+    return text
+
+
+def hero_name(hid, meta=None) -> str:
+    """英雄英文名：优先内置 i18n，未知 ID 时回退到已下载的干净英文名。"""
+    key = "" if hid is None else str(hid).strip()
+    name = display_hero_name(key)
+    if name == f"Champion {key}" and isinstance(meta, dict):
+        fallback = _clean_english(meta.get("name_en"))
+        if fallback:
+            return fallback
+    return name
+
+
+def hero_title(hid, meta=None) -> str:
+    """英雄英文称号：优先内置 i18n，未知 ID 时回退到已下载的干净英文称号。"""
+    key = "" if hid is None else str(hid).strip()
+    title = display_hero_title(key)
+    if not title and isinstance(meta, dict):
+        fallback = _clean_english(meta.get("nick_en"))
+        if fallback:
+            return fallback
+    return title
+
+
+def augment_name(aid, meta=None) -> str:
+    """海克斯英文名（优先内置 i18n，未知 ID 回退到已下载的干净英文名）；五杀乐队附注技能键。"""
+    key = "" if aid is None else str(aid).strip()
     if not key:
         return tr("common.not_detected")
     name = display_augment_name(key)
+    if name == f"Augment {key}" and isinstance(meta, dict):
+        fallback = _clean_english(meta.get("name_en"))
+        if fallback:
+            name = fallback
     if key in recommend.PENTAKILL:
         return tr("augment.display.skill_name", name=name, key=recommend.PENTAKILL[key])
     return name
@@ -423,8 +465,27 @@ class MainWindow(QMainWindow):
             finally:
                 self._popup_open = False
             if ask == QMessageBox.Yes:
-                st = self.engine.store
-                threading.Thread(target=lambda: st.sync_data(force=True, manual=True), daemon=True).start()
+                threading.Thread(target=self._run_manual_sync, daemon=True).start()
+
+    def _run_manual_sync(self) -> None:
+        """手动确认更新统计数据后，补拉新卡英文名并通知引擎刷新匹配器、图标与缓存。"""
+        st = self.engine.store
+        log = logging.getLogger(__name__)
+        try:
+            st.sync_data(force=True, manual=True)
+        except Exception:
+            log.exception("Manual stats sync failed")
+            return
+        if hasattr(st, "fill_augment_names"):
+            try:
+                st.fill_augment_names()
+            except Exception:
+                log.exception("Failed to fill augment names after manual sync")
+        if hasattr(self.engine, "on_data_updated"):
+            try:
+                self.engine.on_data_updated()
+            except Exception:
+                log.exception("Failed to refresh engine state after manual sync")
 
     def _save_settings(self):
         s = self.engine.settings
@@ -489,7 +550,7 @@ class MainWindow(QMainWindow):
         if cands:
             self.cands.addWidget(QLabel(tr("hero.candidates")))
         for c in cands[:6]:
-            b = QPushButton(display_hero_name(c.get("id")))
+            b = QPushButton(hero_name(c.get("id"), c))
             b.clicked.connect(lambda _=False, hid=c.get("id"): self.engine.set_hero(hid))
             self.cands.addWidget(b)
         self.cands.addStretch(1)
@@ -538,8 +599,8 @@ class MainWindow(QMainWindow):
             if r.get("pick") is not None:
                 rating.append(tr("stats.pickrate", pct=_pct(r['pick'])))
             self.hero_label.setText(
-                f"<span style='font-size:18px'><b>{escape(display_hero_name(hid))}</b></span> "
-                f"{escape(display_hero_title(hid))}<br>"
+                f"<span style='font-size:18px'><b>{escape(hero_name(hid, h))}</b></span> "
+                f"{escape(hero_title(hid, h))}<br>"
                 f"{' · '.join(rating)}")
         else:
             self.hero_label.setText(f"<b>{tr('hero.none_selected')}</b>")
@@ -566,9 +627,11 @@ class MainWindow(QMainWindow):
         top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
         top.sort(key=lambda a: -a["delta"])
         if top:
+            augs = getattr(getattr(getattr(self, "engine", None), "store", None), "augments", None) or {}
             out.append(f"<b>{tr('augment.recommended_header')}</b>")
             for a in top[:8]:
-                out.append(f"&nbsp;&nbsp;{escape(augment_name(a.get('id')))} "
+                aid = a.get("id")
+                out.append(f"&nbsp;&nbsp;{escape(augment_name(aid, augs.get(str(aid))))} "
                            f"<span style='color:#777'>{rarity_label(a.get('rarity'))}"
                            f"</span> <b style='color:#2e9d5b'>{a['delta']:+.1f}</b>")
         return "<br>".join(out)
@@ -590,12 +653,14 @@ class MainWindow(QMainWindow):
             fr.setVisible(i < show_n)
         for lab in self.offer_cards[len(ev["slots"]):]:
             lab.setText("")
+        augs = getattr(getattr(getattr(self, "engine", None), "store", None), "augments", None) or {}
         for lab, r in zip(self.offer_cards, ev["slots"]):
             v, col = verdict_label(r.get("verdict"))
             if r.get("verdict") == "best" and r.get("sample_warning"):
                 v = tr("sample.best_reference")
+            aid = r.get("augment_id")
             lines = [f"<b style='color:{col}'>{v}</b>",
-                     f"<b>{escape(augment_name(r.get('augment_id')))}</b>"]
+                     f"<b>{escape(augment_name(aid, augs.get(str(aid))))}</b>"]
             meta = [rarity_label(r.get("rarity"))]
             lines.append("<span style='color:#777'>" + " ".join(m for m in meta if m) + "</span>")
             if r["verdict"] == "nodata":
@@ -699,7 +764,7 @@ class Tray(QSystemTrayIcon):
         s = self.engine.snapshot()
         h = s.get("hero")
         self.setToolTip(tr("app.name_version", version=__version__) + "\n" + phase_label(s.get("phase")) +
-                        (tr("tray.tooltip_champion", name=display_hero_name(s.get("hero_id"))) if h else ""))
+                        (tr("tray.tooltip_champion", name=hero_name(s.get("hero_id"), h)) if h else ""))
 
     def quit(self):
         self.hide()
