@@ -275,9 +275,12 @@ def test_memo_still_screen_cache_reuses_empty_result_until_hold_expires():
 # ---------- 11. 识别循环反复出错重启并提醒一次 ----------
 
 
-def test_vision_restart_marks_failing_and_overlay_notifies_once():
+def test_vision_restart_marks_failing_and_overlay_notifies_once(monkeypatch):
     from lolhex.engine import Engine
     from lolhex.ui import overlay
+
+    monkeypatch.setattr(overlay.win, "find_game_window", lambda: None)
+    monkeypatch.setattr(overlay.win, "find_client_window", lambda: None)
 
     eng = Engine.__new__(Engine)
     eng._lock = threading.RLock()

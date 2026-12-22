@@ -953,7 +953,7 @@ class ControlPanel(QWidget):
             if pk:
                 parts.append(f"<span style='color:#c9a0ff'>{escape(pk)}</span>")
         if d:
-            parts.extend(buildview.lines(d, self.engine.icons, show_win, size=22, compact=True))
+            parts.extend(buildview.lines(d, self.engine.icons, show_win, size=20, compact=True))
             top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
             top.sort(key=lambda a: -a["delta"])
             if top:

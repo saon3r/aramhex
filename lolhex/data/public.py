@@ -397,6 +397,19 @@ def download(base_url: str, manifest: dict, dest: Path, timeout: float = 30, pro
         raise
 
 
+_UPGRADED_BOOTS_FALLBACK = frozenset({"3006", "3008", "3009", "3020", "3047", "3111", "3158"})
+_BASIC_BOOTS_ID = "1001"
+
+
+def _valid_item_id(value) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    s = str(value)
+    if not (1 <= len(s) <= 6) or not s.isascii() or not s.isdigit():
+        return None
+    return s
+
+
 class PublicStore(DataStore):
     def __init__(self, root: Path, refresh_hours: float = 6.0, bundled: Path | None = None,
                  check_updates: bool = True, base_url: str | list[str] | None = None,
@@ -822,6 +835,240 @@ class PublicStore(DataStore):
             if len(rows) == 3:  # 卡片另一侧的空位只放三行；人工推荐的先后顺序不重排
                 break
         return {"source": cfg["source"], "items": rows} if rows else None
+
+    _UPGRADED_BOOTS_FALLBACK = _UPGRADED_BOOTS_FALLBACK
+    _BASIC_BOOTS_ID = _BASIC_BOOTS_ID
+
+    def hero_core_builds(self, hero_id: str) -> tuple[list[dict], dict]:
+        """核心三件套（core_builds.json）：保持数据顺序，最多三条有效出装。"""
+        if not self.dataset:
+            return [], {}
+        table = self.dataset.optional_table("core_builds.json")
+        if not table:
+            return [], {}
+        hid = str(hero_id)
+        raw = table.get(hid)
+        builds: list[dict] = []
+        if isinstance(raw, list):
+            for x in raw:
+                if not isinstance(x, dict):
+                    continue
+                raw_items = x.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    continue
+                items: list[str] = []
+                valid_items = True
+                for it in raw_items:
+                    iid = _valid_item_id(it)
+                    if iid is None:
+                        valid_items = False
+                        break
+                    items.append(iid)
+                if not valid_items:
+                    continue
+                g = x.get("games")
+                if type(g) is not int or g <= 0:
+                    continue
+                w = x.get("wins")
+                if w is not None:
+                    if type(w) is not int or not (0 <= w <= g):
+                        continue
+                    win = w / g
+                else:
+                    raw_win = x.get("win") if "win" in x else x.get("win_rate")
+                    if not isinstance(raw_win, (int, float)) or isinstance(raw_win, bool):
+                        continue
+                    win = float(raw_win)
+                    if not (math.isfinite(win) and 0.0 <= win <= 1.0):
+                        continue
+                    w = round(win * g)
+                raw_pick = x.get("pick") if "pick" in x else x.get("pick_rate")
+                if isinstance(raw_pick, (int, float)) and not isinstance(raw_pick, bool):
+                    p = float(raw_pick)
+                    pick = p if math.isfinite(p) and 0.0 <= p <= 1.0 else None
+                else:
+                    pick = None
+                builds.append({
+                    "items": items,
+                    "games": g,
+                    "wins": w,
+                    "win": win,
+                    "pick": pick,
+                    "ordered": bool(x.get("ordered", True)),
+                })
+                if len(builds) == 3:
+                    break
+        components = self.dataset.meta.get("components")
+        core_meta = components.get("core") if isinstance(components, dict) else None
+        if not isinstance(core_meta, dict):
+            core_meta = {}
+        raw_fallback = core_meta.get("all_fallback_heroes")
+        all_fallback = {str(h) for h in raw_fallback} if isinstance(raw_fallback, (list, tuple, set)) else set()
+        default_band = core_meta.get("default_band")
+        band = "all" if hid in all_fallback else (default_band if isinstance(default_band, str) and default_band else "high")
+        date = str(core_meta.get("end_exclusive") or self.dataset.snapshot_at or "")[:10] or None
+        return builds, {"band": band, "date": date}
+
+    def hero_destiny_items(self, hero_id: str) -> list[dict]:
+        """命运之武器（3081）首件传说装备建议：去重、最多三条，附相对基线胜率差（pp）。"""
+        if not self.dataset:
+            return []
+        table = self.dataset.optional_table("hero_augment_items.json")
+        hero = table.get(str(hero_id))
+        cfg = hero.get("3081") if isinstance(hero, dict) else None
+        if not isinstance(cfg, dict) or cfg.get("source") not in ("stats", "community", "manual"):
+            return []
+        raw = cfg.get("items")
+        if not isinstance(raw, list):
+            return []
+        baseline_win: float | None = None
+        base = cfg.get("baseline")
+        if isinstance(base, dict):
+            bg, bw = base.get("games"), base.get("wins")
+            if type(bg) is int and bg > 0 and type(bw) is int and 0 <= bw <= bg:
+                baseline_win = bw / bg
+        rows: list[dict] = []
+        seen: set[str] = set()
+        for x in raw:
+            if not isinstance(x, dict):
+                continue
+            iid = _valid_item_id(x.get("item"))
+            if iid is None or iid in seen:
+                continue
+            g, w = x.get("games"), x.get("wins")
+            if (g is not None or w is not None) and not (
+                type(g) is int and g > 0 and type(w) is int and 0 <= w <= g
+            ):
+                continue
+            show = cfg.get("show_winrate", True) is True and x.get("show_winrate", True) is True
+            win = w / g if show and g else None
+            delta = round((win - baseline_win) * 100, 2) if win is not None and baseline_win is not None else None
+            meta = self.items.get(iid) or {}
+            name = (metadata._english(meta.get("name"))
+                    or metadata._english(x.get("name"))
+                    or tr("overlay.item_hint.unknown_item", id=iid))
+            rows.append({
+                "item": iid,
+                "name": name,
+                "icon": meta.get("icon"),
+                "games": g,
+                "win": win,
+                "delta": delta,
+            })
+            seen.add(iid)
+            if len(rows) == 3:
+                break
+        return rows
+
+    def hero_item_stats(self, hero_id: str) -> dict:
+        """单英雄装备统计：传说推荐、鞋子、全部持有，以及各自基线胜率/局数与截止日期。"""
+        if not self.dataset:
+            return {
+                "legendary": [],
+                "boots": [],
+                "holdings": [],
+                "baseline_win": None,
+                "baseline_games": 0,
+                "holdings_baseline_win": None,
+                "holdings_baseline_games": 0,
+                "date": None,
+            }
+        item_meta = self.dataset.optional_table("item_metadata.json")
+        rec_table = (self.dataset.optional_table("hero_item_recommendations.json")
+                     or self.dataset.optional_table("hero_items.json"))
+        rec_heroes = self.dataset.optional_table("equipment_recommendation_heroes.json")
+        hold_table = self.dataset.optional_table("hero_item_holdings.json")
+        eq_heroes = self.dataset.optional_table("equipment_heroes.json")
+
+        low_threshold = self.dataset.meta.get("low_sample_threshold")
+        if type(low_threshold) is not int or low_threshold <= 0:
+            low_threshold = 3000
+
+        hid = str(hero_id)
+
+        def _baseline(tbl) -> tuple[float | None, int]:
+            row = tbl.get(hid) if isinstance(tbl, dict) else None
+            if not isinstance(row, dict):
+                return None, 0
+            g, w = row.get("games"), row.get("wins")
+            if type(g) is int and g > 0 and type(w) is int and 0 <= w <= g:
+                return w / g, g
+            return None, 0
+
+        heroes_all = self.dataset.table(None)[0]
+        base_win, base_games = _baseline(rec_heroes)
+        if base_games == 0:
+            base_win, base_games = _baseline(eq_heroes)
+        if base_games == 0:
+            base_win, base_games = _baseline(heroes_all)
+
+        hold_base_win, hold_base_games = _baseline(eq_heroes)
+        if hold_base_games == 0:
+            hold_base_win, hold_base_games = _baseline(heroes_all)
+
+        if item_meta:
+            boots_ids = {
+                str(k) for k, v in item_meta.items()
+                if isinstance(v, dict)
+                and isinstance(v.get("types"), (list, tuple, set))
+                and "Boots" in v["types"]
+                and str(k) != _BASIC_BOOTS_ID
+            }
+        else:
+            boots_ids = _UPGRADED_BOOTS_FALLBACK
+
+        def _parse_rows(hero_rows, b_win: float | None, b_games: int, category_fn) -> list[dict]:
+            if not isinstance(hero_rows, dict):
+                return []
+            out: list[dict] = []
+            for raw_iid, x in hero_rows.items():
+                iid = _valid_item_id(raw_iid)
+                if iid is None or not isinstance(x, dict):
+                    continue
+                g, w = x.get("games"), x.get("wins")
+                if type(g) is not int or g <= 0 or type(w) is not int or not (0 <= w <= g):
+                    continue
+                win = w / g
+                out.append({
+                    "item": iid,
+                    "games": g,
+                    "wins": w,
+                    "win": win,
+                    "pick": g / b_games if b_games > 0 else None,
+                    "delta": round((win - b_win) * 100, 2) if b_win is not None else None,
+                    "low_sample": bool(x["low_sample"]) if "low_sample" in x else g < low_threshold,
+                    "category": category_fn(iid),
+                })
+            out.sort(key=lambda r: (-r["games"], r["item"]))
+            return out
+
+        def _holding_category(iid: str) -> str:
+            if iid in boots_ids:
+                return "boots"
+            im = item_meta.get(iid) if isinstance(item_meta, dict) else None
+            if isinstance(im, dict) and im.get("category") == "complete_equipment":
+                return "legendary"
+            return "other"
+
+        legendary = _parse_rows(rec_table.get(hid), base_win, base_games, lambda _iid: "legendary")
+        holdings = _parse_rows(hold_table.get(hid), hold_base_win, hold_base_games, _holding_category)
+        boots = [r for r in holdings if r["category"] == "boots"]
+
+        components = self.dataset.meta.get("components")
+        eq_meta = components.get("equipment_holdings") if isinstance(components, dict) else None
+        end_excl = eq_meta.get("end_exclusive") if isinstance(eq_meta, dict) else None
+        date = str(end_excl or self.dataset.snapshot_at or "")[:10] or None
+
+        return {
+            "legendary": legendary,
+            "boots": boots,
+            "holdings": holdings,
+            "baseline_win": base_win,
+            "baseline_games": base_games,
+            "holdings_baseline_win": hold_base_win,
+            "holdings_baseline_games": hold_base_games,
+            "date": date,
+        }
 
     def hero(self, hero_id: str, allow_network: bool = True) -> dict | None:
         """统计口径的单英雄资料：只有有统计的海克斯，带稀有度和本英雄出场占比。

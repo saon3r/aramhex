@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from . import recommend
+from .data import metadata
 from .messages import tr
 
 
@@ -12,12 +13,28 @@ from .messages import tr
 SUMMONER_MIN_PICK = 0.03
 SUMMONER_MIN_GAMES = 1000
 SUMMONER_SHOW = 3
+BOOTS_MIN_PICK = 0.02
 
 
 def sort_summoners(rows: list[dict]) -> list[dict]:
     enough = sorted((r for r in rows if r["pick"] >= SUMMONER_MIN_PICK
                      and (r.get("games") or 0) >= SUMMONER_MIN_GAMES), key=lambda r: -r["win"])
     return enough[:SUMMONER_SHOW] or sorted(rows, key=lambda r: -r["games"])[:1]
+
+
+def top_boots(rows: list[dict], limit: int = 3) -> list[dict]:
+    if limit <= 0 or not rows:
+        return []
+    enough = sorted(
+        (r for r in rows
+         if not r.get("low_sample")
+         and (r.get("pick") or 0) >= BOOTS_MIN_PICK
+         and r.get("win") is not None),
+        key=lambda r: (-r["win"], -(r.get("games") or 0)),
+    )
+    if enough:
+        return enough[:limit]
+    return sorted(rows, key=lambda r: (-(r.get("games") or 0), -(r.get("win") or 0.0)))[:limit]
 
 
 def hero_panel(store, hero_key, k: int = 300) -> dict | None:
@@ -49,11 +66,85 @@ def hero_panel(store, hero_key, k: int = 300) -> dict | None:
                      "sample": recommend.sample_level(((blend or {}).get(a["id"]) or {}).get("games_all")
                                                       or x.get("games"))})
 
-    items = store.items
+    items = getattr(store, "items", None) or {}
 
     def item(i, name=None):
-        it = items.get(str(i), {})
-        return {"id": str(i), "name": it.get("name") or name or str(i), "icon": it.get("icon")}
+        it = items.get(str(i)) or {}
+        label = (metadata._english(it.get("name"))
+                 or metadata._english(name)
+                 or tr("overlay.item_hint.unknown_item", id=str(i)))
+        return {"id": str(i), "name": label, "icon": it.get("icon")}
+
+    # 核心三件套（有 hero_core_builds 时提供）
+    core_builds, core_builds_meta = [], {}
+    if hasattr(store, "hero_core_builds"):
+        cb_rows, cb_meta = store.hero_core_builds(hid)
+        core_builds = [
+            {
+                "items": [item(iid) for iid in b["items"]],
+                "win": b["win"],
+                "pick": b.get("pick"),
+                "games": b["games"],
+                "ordered": b.get("ordered", True),
+            }
+            for b in (cb_rows or [])
+        ]
+        core_builds_meta = dict(cb_meta) if isinstance(cb_meta, dict) else {}
+
+    # 命运之武器首件装备推荐（有 hero_destiny_items 时提供）
+    destiny_items = []
+    if hasattr(store, "hero_destiny_items"):
+        destiny_items = [
+            {
+                "item": item(r["item"], r.get("name")),
+                "win": r.get("win"),
+                "delta": r.get("delta"),
+                "games": r.get("games"),
+            }
+            for r in (store.hero_destiny_items(hid) or [])
+        ]
+
+    # 分类装备统计（传说成装 / 鞋子 / 全部持有）
+    items_legendary, boots, items_holdings, item_stats_date = [], [], [], None
+    if hasattr(store, "hero_item_stats"):
+        st = store.hero_item_stats(hid) or {}
+        items_legendary = [
+            {
+                "item": item(r["item"]),
+                "games": r["games"],
+                "win": r["win"],
+                "delta": r.get("delta"),
+                "pick": r.get("pick"),
+                "low_sample": bool(r.get("low_sample", False)),
+                "category": "legendary",
+            }
+            for r in (st.get("legendary") or [])
+        ]
+        boots = [
+            {
+                "item": item(r["item"]),
+                "games": r["games"],
+                "win": r["win"],
+                "delta": r.get("delta"),
+                "pick": r.get("pick"),
+                "low_sample": bool(r.get("low_sample", False)),
+                "category": "boots",
+            }
+            for r in (st.get("boots") or [])
+        ]
+        items_holdings = [
+            {
+                "item": item(r["item"]),
+                "games": r["games"],
+                "win": r["win"],
+                "delta": r.get("delta"),
+                "pick": r.get("pick"),
+                "low_sample": bool(r.get("low_sample", False)),
+                "category": r.get("category") or "other",
+            }
+            for r in (st.get("holdings") or [])
+        ]
+        item_stats_date = st.get("date")
 
     # 自采统计的召唤师技能、装备（数据里有 hero_spells.json / hero_items.json 才有）
     summoners, sum_src, item_stats = [], "", []
@@ -63,8 +154,11 @@ def hero_panel(store, hero_key, k: int = 300) -> dict | None:
         summoners = [{**r, "spells": [{"id": x, "name": (spells.get(x) or {}).get("name") or x,
                                        "icon": (spells.get(x) or {}).get("icon")} for x in r["spells"]]}
                      for r in sort_summoners(rows)]
+    if items_legendary:
+        item_stats = items_legendary[:6]
+    elif hasattr(store, "hero_items"):
         rows, _ = store.hero_items(hid)
-        item_stats = [{**r, "item": item(r["item"])} for r in rows[:6]]
+        item_stats = [{**r, "item": item(r["item"])} for r in (rows or [])[:6]]
     rank = (store.ranks.get("heroes") or {}).get(hid, {})
     n_heroes = len(store.ranks.get("heroes") or {}) or None
     return {
@@ -76,4 +170,11 @@ def hero_panel(store, hero_key, k: int = 300) -> dict | None:
         "win_source": ag.get("label") or tr("data.no_stats"), "summoners": summoners,
         "summoner_source": sum_src if summoners else "", "summoner_source_date": str(getattr(getattr(store, "dataset", None), "snapshot_at", "") or "")[:10] or None,
         "item_stats": item_stats,
+        "core_builds": core_builds,
+        "core_builds_meta": core_builds_meta,
+        "destiny_items": destiny_items,
+        "boots": boots,
+        "items_legendary": items_legendary,
+        "items_holdings": items_holdings,
+        "item_stats_date": item_stats_date,
     }

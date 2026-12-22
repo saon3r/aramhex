@@ -30,6 +30,7 @@ from .badgepos import POSITIONS as BADGE_POSITIONS, BadgePosPreview
 from . import buildview
 from .data_status import data_status_html
 from .herosearch import hero_completer
+from .itemexplorer import StatsExplorer
 
 VERDICT_COLORS = {"best": "#2e9d5b", "ok": "#3b7dd8", "reroll": "#d0533f",
                   "unknown": "#888", "nodata": "#888"}
@@ -217,7 +218,7 @@ class MainWindow(QMainWindow):
         self._hint_shown = False
         self.setWindowTitle(tr("app.name_version", version=__version__))
         self.setWindowIcon(app_icon())
-        self.resize(700, 820)
+        self.resize(760, 860)
         self.setMinimumSize(360, 260)
 
         root = QWidget()
@@ -298,7 +299,17 @@ class MainWindow(QMainWindow):
         self.tab_hero.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.tab_hero.setTextInteractionFlags(Qt.TextSelectableByMouse)
         w1 = QWidget()
-        QVBoxLayout(w1).addWidget(self.tab_hero)
+        l1 = QVBoxLayout(w1)
+        l1.setContentsMargins(8, 8, 8, 8)
+        l1.setSpacing(8)
+        hero_card = _card()
+        hcl = QVBoxLayout(hero_card)
+        hcl.setContentsMargins(10, 8, 10, 8)
+        hcl.addWidget(self.tab_hero)
+        l1.addWidget(hero_card)
+        self.explorer = StatsExplorer()
+        self.explorer.hide()
+        l1.addWidget(self.explorer, 1)
         self.tabs.addTab(w1, tr("tab.build"))
 
         w2 = QWidget()
@@ -613,27 +624,31 @@ class MainWindow(QMainWindow):
             self.cs_label.hide()
         self._set_candidates(snap.get("candidates") or [])
 
-        key = (hid, d.get("date"), d.get("data_revision"), self.engine.icons.version, dd.get("band_effective")) if d else None
+        key = (hid, d.get("date"), d.get("data_revision"), self.engine.icons.version,
+               dd.get("band_effective"), dd.get("static_at"), id(d), show_win) if d else None
         if d and self._panel_hero != key:
             self._panel_hero = key
             self.tab_hero.setText(self._hero_html(d, show_win))
+            self.explorer.set_data(d, self.engine.icons, show_win=show_win)
         elif not d:
             self._panel_hero = None
             self.tab_hero.setText(f"<span style='color:#777'>{tr('hero.no_champion_yet')}</span>")
+            self.explorer.set_data(None, self.engine.icons, show_win=show_win)
         self._render_offer(snap.get("evaluation"), show_win)
 
     def _hero_html(self, d, show_win) -> str:
-        out = buildview.lines(d, self.engine.icons, show_win, size=28)
+        out = buildview.lines(d, self.engine.icons, show_win, size=22)
         top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
         top.sort(key=lambda a: -a["delta"])
         if top:
             augs = getattr(getattr(getattr(self, "engine", None), "store", None), "augments", None) or {}
-            out.append(f"<b>{tr('augment.recommended_header')}</b>")
-            for a in top[:8]:
-                aid = a.get("id")
-                out.append(f"&nbsp;&nbsp;{escape(augment_name(aid, augs.get(str(aid))))} "
-                           f"<span style='color:#777'>{rarity_label(a.get('rarity'))}"
-                           f"</span> <b style='color:#2e9d5b'>{a['delta']:+.1f}</b>")
+            chips = [
+                f"{escape(augment_name(a.get('id'), augs.get(str(a.get('id')))))} "
+                f"<b style='color:#2e9d5b'>{a['delta']:+.1f}</b>"
+                for a in top[:5]
+            ]
+            out.append(f"<b>{tr('augment.recommended_header')}</b>&nbsp;&nbsp;"
+                       + tr("common.list_separator").join(chips))
         return "<br>".join(out)
 
     def _render_offer(self, ev, show_win):

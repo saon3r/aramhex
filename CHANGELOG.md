@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0
+
+- **Champion Core Builds, Weapon of Destiny, Boots & Full Item Stats Explorer:**
+  - **Core 3-item builds:** Displays each champion's top 3 core 3-item build paths (icons, English item names, win rate, and pick rate, noting Top 5% vs All players) in both the Main Window and the compact in-game overlay.
+  - **Weapon of Destiny:** Shows the best first legendary item picks for the selected champion with win rate and `+/-pp` delta vs champion average in the Main Window.
+  - **Boots comparison:** Highlights the best-performing upgraded boots for each champion in both the Main Window and the in-game overlay.
+  - **Interactive Items & Augments Explorer (Main Window):** Added a searchable, sortable stats table right inside the **Items & spells** tab with:
+    - Instant **Items / Augments** toggle with live counts;
+    - Category filters (**Legendary**, **Boots**, **All holdings** for items; **All**, **Prismatic**, **Gold**, **Silver** for augments);
+    - Live name search, **Win rate / Delta / Pick rate / Games** sorting (dropdown + clickable column headers), Data Dragon item icons, and a **Hide low sample** checkbox (enabled by default).
+  - **Zero new servers & 100% English:** Powered entirely by the existing `aramhex-data` feed and Data Dragon English item metadata/icons (all 197 referenced items covered), with zero CJK leaks offline or online.
+
 ## 1.1.11
 
 - **Recognition reliability & recovery:**
